@@ -1289,7 +1289,27 @@ class BatchBridge:
             if record.get("pull_request_repo"):
                 from . import pull_requests
 
-                pin = await pull_requests.stage(self, storage, event_id, record)
+                try:
+                    pin = await pull_requests.stage(self, storage, event_id, record)
+                except (ValueError, PermissionError) as exc:
+                    # Staging rejections repeat on every retry. Fail visibly instead of
+                    # leaving the request in "submitting" once Cloud Tasks stops retrying.
+                    try:
+                        await asyncio.to_thread(client.delete_job, name=name)
+                    except NotFound:
+                        await self.repository.release_event(
+                            f"{record.get('slot_pool', 'claude-slot')}:{record['slot']}",
+                            record["slot_token"],
+                        )
+                        record.update(status="failed", worker_stopped=True)
+                    else:
+                        record.update(status="running", started=record.get("started", time.time()))
+                    record["cancel_requested"] = True  # Never create the worker later.
+                    await observability.report(self, "pull_request_failed", event_id, record)
+                    await self.notify(
+                        event_id, record, "failed", f"Couldn’t prepare the pull request: {exc}"
+                    )
+                    return
                 record["pull_request"] = pin.model_dump()
                 await self.repository.set_connector_state(f"claude-event:{event_id}", record)
             manifest = {

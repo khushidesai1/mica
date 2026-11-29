@@ -47,7 +47,9 @@ namespace, cookies and links are unchanged.
 ## Checkout and patch limits
 
 The controller downloads a pinned archive and verifies blobs against the complete Git tree.
-Unchanged binary fixtures and executable files remain available for tests. Secret-like files,
+The expected root is the default-branch commit's `tree.sha`; the trees API echoes a requested
+commit SHA, so its `sha` field is not a tree hash. A staging rejection fails the request with its
+reason instead of leaving it submitting; no worker is created. Unchanged binary fixtures and executable files remain available for tests. Secret-like files,
 links, submodules and unsafe paths are omitted and cannot be overwritten through a proposal.
 The worker's editable checkout is `contrib/<owner>/<repo>/`; its read-only base is
 `inputs/pull-request/<owner>/<repo>/`. Checkpoints retain edits and deletions for recovery.
