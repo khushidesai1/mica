@@ -140,6 +140,9 @@ Conversational saves reconsider only the conflicting paths against current files
 three-attempt budget. Already accepted edits and the original thread entry remain intact.
 When a reviewed replacement matches the current snapshot, its conflict copy is archived with
 the update. A verified thread entry alone cannot establish that a conflicting project edit saved.
+Worker proposals have no repair step and keep their fixed base, so a retry can only re-create
+the same conflict. Once its `_unmerged/` copies and thread entry verify, a worker save completes;
+the receipt lists those copies and maintenance reconciles them. Rejected worker paths still retry.
 
 Attempts are persisted before each model call, with at most three attempts per save per hour.
 Further queue retries during that window keep the save pending without another model call or

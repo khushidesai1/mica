@@ -508,7 +508,11 @@ async def process(bridge: BatchBridge, event_id: str, storage: Storage) -> None:
                 await asyncio.to_thread(storage.put, cache_key, json.dumps(cached).encode())
             saved = project_memory.Saved.model_validate(cached["saved"])
             import_origin = session_review.origin(record)
-            if (saved.rejected or saved.unmerged) and not import_origin:
+            # A worker proposal is rebased on its fixed base_head, so a conflict recurs on
+            # every retry. Its _unmerged/ copies are the durable result that compaction
+            # reconciles; retrying only re-commits them. Editor conflicts still repair below.
+            worker_conflict = cached["source"] == "worker" and not saved.rejected
+            if (saved.rejected or saved.unmerged) and not import_origin and not worker_conflict:
                 cached.pop("saved", None)
                 if saved.unmerged and not saved.rejected and cached["source"] == "editor":
                     paths = sorted({p.split("/", 2)[-1] for p in saved.unmerged})
@@ -523,6 +527,8 @@ async def process(bridge: BatchBridge, event_id: str, storage: Storage) -> None:
                 raise RuntimeError("Memory save rejected or conflicted; source retained")
             stage = "verify"
             receipt = await verify(backend, grant.project_id, update) if update else {}
+            if receipt and worker_conflict and saved.unmerged:
+                receipt["unmerged"] = sorted(saved.unmerged)
             import_result: dict[str, Any] = {}
             if import_origin and record["status"] == "complete":
                 from . import session_import

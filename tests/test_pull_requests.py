@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock
 
 import httpx
 import pytest
+from google.api_core.exceptions import NotFound
 from test_analysis_batch import bridge, payload  # noqa: F401
 from test_github_connections import KEY, OWNER, tokens
 from test_pull_request_files import checkout, proposal
@@ -341,3 +342,115 @@ async def test_deleted_approved_branch_is_not_recreated(prepared):
     count = len(gh.mutations)
     await pull_requests.decide(bridge, bridge.store, action, None)
     assert len(gh.mutations) == count and gh.head == ""
+
+
+def github_checkout(gh, contents):
+    """Serve read-only staging endpoints with GitHub's real trees-endpoint semantics."""
+    import gzip
+    import io
+    import tarfile
+
+    commit = "e" * 40
+    index = files.Index(
+        commit=commit,
+        entries={p: files.Entry(sha=files.blob_sha(d), mode="100644") for p, d in contents.items()},
+    )
+    tree_sha = files.tree_sha(index, [])
+    listing = [
+        {"path": p, "mode": "100644", "type": "blob", "sha": files.blob_sha(d)}
+        for p, d in contents.items()
+    ] + [{"path": "src", "mode": "040000", "type": "tree", "sha": "f" * 40}]
+    raw = io.BytesIO()
+    with tarfile.open(fileobj=raw, mode="w:gz") as archive:
+        for path, data in contents.items():
+            info = tarfile.TarInfo(f"repo-{commit[:7]}/{path}")
+            info.size = len(data)
+            archive.addfile(info, io.BytesIO(data))
+    assert gzip.decompress(raw.getvalue())
+    base = "/repos/" + gh.pin.repo
+    requested = []
+
+    def handle(request):
+        path = request.url.path
+        if request.url.host == "codeload.github.com":
+            return httpx.Response(200, content=raw.getvalue())
+        if path == base + "/commits/main":
+            return httpx.Response(200, json={"sha": commit, "commit": {"tree": {"sha": tree_sha}}})
+        if path.startswith(base + "/git/trees/"):
+            sha = path.rsplit("/", 1)[1]
+            requested.append(sha)
+            # GitHub echoes the requested SHA, even when that SHA names a commit.
+            return httpx.Response(200, json={"sha": sha, "tree": listing, "truncated": False})
+        if path == base + "/tarball/" + commit:
+            location = f"https://codeload.github.com/{gh.pin.repo}/legacy.tar.gz/{commit}"
+            return httpx.Response(302, headers={"location": location})
+        return gh.handle(request)
+
+    return handle, commit, tree_sha, requested
+
+
+async def test_stage_verifies_checkout_against_the_commit_tree(prepared, monkeypatch):
+    bridge, eid, record, gh, action = prepared
+    record.pop("pull_request")
+    handle, commit, tree_sha, requested = github_checkout(
+        gh, {"src/main.py": b"print('before')\n", "README.md": b"Read me\n"}
+    )
+    real = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx, "AsyncClient", lambda **kw: real(**{"transport": httpx.MockTransport(handle), **kw})
+    )
+    monkeypatch.setattr(project_memory, "client_for", lambda credential: httpx.AsyncClient())
+    pin = await pull_requests.stage(bridge, bridge.store, eid, record)
+    assert (pin.commit, pin.repo, requested) == (commit, gh.pin.repo, [tree_sha])
+    index = files.Index.model_validate_json(bridge.store.get(pin.index_key)[0])
+    assert files.tree_sha(index, []) == tree_sha
+    assert set(index.entries) == {"src/main.py", "README.md"}
+
+
+async def test_stage_still_rejects_a_tree_missing_entries(prepared, monkeypatch):
+    bridge, eid, record, gh, action = prepared
+    record.pop("pull_request")
+    handle, _, _, _ = github_checkout(gh, {"src/main.py": b"print('before')\n"})
+
+    def partial(request):
+        response = handle(request)
+        if "/git/trees/" in request.url.path:
+            body = json.loads(response.content)
+            body["tree"] = [{"path": "other.py", "mode": "100644", "type": "blob", "sha": "1" * 40}]
+            return httpx.Response(200, json=body)
+        return response
+
+    real = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx, "AsyncClient", lambda **kw: real(**{"transport": httpx.MockTransport(partial), **kw})
+    )
+    monkeypatch.setattr(project_memory, "client_for", lambda credential: httpx.AsyncClient())
+    with pytest.raises(ValueError, match="Incomplete repository tree"):
+        await pull_requests.stage(bridge, bridge.store, eid, record)
+
+
+async def test_staging_rejection_fails_request_without_creating_a_worker(bridge, monkeypatch):
+    eid = await bridge.accept(payload())
+    key = "claude-event:" + eid
+    record = await bridge.repository.get_connector_state(key)
+    record["pull_request_repo"] = "other-owner/project"
+    await bridge.repository.set_connector_state(key, record)
+    stage = AsyncMock(side_effect=ValueError("Incomplete repository tree"))
+    monkeypatch.setattr(pull_requests, "stage", stage)
+
+    def delete(name):
+        if name not in bridge.test_states:
+            raise NotFound("never created")
+
+    bridge.test_client.delete_job.side_effect = delete
+    assert await bridge.process(eid, 0) == "failed"
+    saved = await bridge.repository.get_connector_state(key)
+    assert saved["status"] == "failed" and saved["cancel_requested"]
+    bridge.test_client.create_job.assert_not_called()
+    claim = await bridge.repository.begin_event(f"{saved['slot_pool']}:{saved['slot']}", 60)
+    assert claim.status == "claimed"  # The worker slot was released.
+    texts = [c.kwargs.get("text", "") for c in bridge.test_slack.chat_update.call_args_list]
+    texts += [c.kwargs.get("text", "") for c in bridge.test_slack.chat_postMessage.call_args_list]
+    assert any("Couldn’t prepare the pull request: Incomplete repository tree" in t for t in texts)
+    assert await bridge.process(eid, 0) == "failed"
+    stage.assert_awaited_once()

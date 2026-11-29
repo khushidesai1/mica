@@ -154,8 +154,12 @@ async def stage(
         branch = info["default_branch"]
         commit = await reference_repos.get_json(client, base + "/commits/" + quote(branch, safe=""))
         sha = commit["sha"]
+        # Verify against the commit's own tree. Requested by commit SHA, the trees API echoes
+        # that commit SHA as its "sha", which can never equal a computed tree hash.
+        root_tree = commit["commit"]["tree"]["sha"]
         tree = await reference_repos.get_json(
-            client, base + "/git/trees/" + sha, params={"recursive": "1"}, limit=16 * 1024**2
+            client, base + "/git/trees/" + root_tree, params={"recursive": "1"},
+            limit=16 * 1024**2,
         )
         if tree.get("truncated"):
             raise ValueError("Repository tree is too large to inspect completely")
@@ -167,7 +171,7 @@ async def stage(
                 if item["type"] != "tree"
             },
         )
-        if files.tree_sha(index, []) != tree["sha"]:
+        if files.tree_sha(index, []) != root_tree:
             raise ValueError("Incomplete repository tree")
         # GitHub redirects private archives to codeload. Do not forward Authorization there.
         response = await client.get(base + "/tarball/" + sha)

@@ -82,6 +82,50 @@ async def test_worker_proposal_is_the_only_writer(memory_chat, monkeypatch):
     assert saved.files["results/tma101.md"].text == result
 
 
+async def test_conflicting_worker_proposal_finishes_once_and_keeps_unmerged_copy(
+    memory_chat, monkeypatch
+):
+    chat = memory_chat
+    chat.decision.return_value = conversation.Decision(route="compute", reply="Plotting.")
+    event_id = await chat.accept(payload(text="Plot a small heatmap"))
+    await chat.process(event_id, 0)
+    manifest = json.loads(
+        chat.store.get(f"tasks/slack-analysis/events/{event_id}/request.json")[0]
+    )
+    # Another turn saves the same topic while the worker runs on its pinned base.
+    current = "type: result\nsource: verified analysis\nstatus: current\n\nCount: 11.\n"
+    latest = await chat.memory_backend.read(chat.pid)
+    await chat.memory_backend.commit(
+        chat.pid, latest, {"results/tma101.md": current}, source="editor", event_id="concurrent"
+    )
+    result = current.replace("11", "12")
+    chat.store.put(
+        f"projects/_threads/{manifest['thread_key']}/pending/{event_id}/memory-proposal.json",
+        json.dumps(
+            {
+                "base_head": manifest["memory"]["head_oid"],
+                "changes": {"results/tma101.md": result},
+                "thread": json.loads(memory_edits()["_thread"]),
+            }
+        ).encode(),
+    )
+    record = await chat.repository.get_connector_state("claude-event:" + event_id)
+    record.update(status="complete", memory_reply="Done.")
+    await chat.repository.set_connector_state("claude-event:" + event_id, record)
+    monkeypatch.setattr(memory_tasks, "edit", AsyncMock())
+    await memory_tasks.process(chat, event_id, chat.store)
+    saved = await chat.memory_backend.read(chat.pid)
+    assert saved.files["results/tma101.md"].text == current
+    conflict = next(p for p in saved.files if p.startswith("_unmerged/"))
+    assert saved.files[conflict].text == result
+    record = await chat.repository.get_connector_state("claude-event:" + event_id)
+    assert record["memory_editor_done"] and "memory_due" not in record
+    assert record["memory_receipt"]["unmerged"] == [conflict]
+    commits = len(chat.github.commits)
+    await memory_tasks.process(chat, event_id, chat.store)
+    assert len(chat.github.commits) == commits
+
+
 async def test_github_outage_keeps_reply_but_retries_memory_task(memory_chat):
     chat = memory_chat
     chat.github.fail = 502
