@@ -342,7 +342,53 @@ async def test_model_calls_are_durably_bounded_and_cooldown_does_not_report_agai
     assert editor.await_count == 4
 
 
-async def test_context_limit_preserves_source_without_calling_model(chat, monkeypatch, caplog):
+async def test_budget_below_required_files_grows_to_fit_them(chat, monkeypatch):
+    # Two files within their own size caps exceeded the default editor budget in production,
+    # so the same failed-turn save hit context_limit at every nightly redispatch.
+    event, _record, key = await start(chat, monkeypatch)
+    lessons = "type: lesson\nsource: Alice\nstatus: current\n\n" + "Lesson. " * 300
+    pending = OPEN + "Pending. " * 300
+    base = await chat.memory_backend.read(chat.pid)
+    await chat.memory_backend.commit(
+        chat.pid, base, {"open.md": pending, "lessons.md": lessons},
+        source="editor", event_id="other",
+    )
+    await chat.repository.patch_connector_state("claude-event:" + event, {
+        "status": "failed", "route": "compute", "memory_reply": "The worker stopped.",
+    })
+    chat.settings.memory_editor_chars = 1000
+    needed = memory_reads.chars({"open.md": pending, "lessons.md": lessons})
+    assert needed > chat.settings.memory_editor_chars
+    requests = []
+    mock_model(monkeypatch, model_response(
+        {"open.md": pending + "Alice: rerun pending.\n"},
+        thread={"paraphrase": "Run failed.", "methods": "Attempted the run."},
+    ), requests)
+    await memory_tasks.process(chat, event, chat.store)
+    supplied = json.loads(requests[0]["messages"][0]["content"])
+    assert supplied["files"] == {"open.md": pending, "lessons.md": lessons}
+    saved = await chat.memory_backend.read(chat.pid)
+    assert saved.files["open.md"].text.startswith(pending)
+    record = await chat.repository.get_connector_state("claude-event:" + event)
+    assert record["memory_editor_done"] and "memory_skipped" not in record
+
+
+def test_editor_budget_is_bounded_by_the_ceiling():
+    files = snapshot({"open.md": "x" * 5000, "lessons.md": "y" * 5000, "INDEX.md": "z" * 100})
+    needed = memory_reads.chars({"open.md": "x" * 5000, "lessons.md": "y" * 5000})
+    assert memory_tasks.editor_budget(files, 32000, ("open.md", "lessons.md")) == 32000
+    assert memory_tasks.editor_budget(files, 1000, ("open.md", "lessons.md")) == needed
+    assert memory_tasks.editor_budget(files, 1000, ("open.md", "missing.md")) == (
+        memory_reads.chars({"open.md": "x" * 5000})
+    )
+    assert memory_tasks.editor_budget(
+        files, 1000, ("open.md", "lessons.md")
+    ) <= memory_tasks.EDITOR_BUDGET_CEILING
+
+
+async def test_context_limit_beyond_ceiling_is_recorded_once_without_retrying(
+    chat, monkeypatch, caplog
+):
     event, _record, key = await start(chat, monkeypatch)
     base = await chat.memory_backend.read(chat.pid)
     await chat.memory_backend.commit(
@@ -352,15 +398,24 @@ async def test_context_limit_preserves_source_without_calling_model(chat, monkey
         source="editor",
         event_id="other",
     )
-    chat.settings.memory_editor_chars = 1000
+    monkeypatch.setattr(memory_tasks, "EDITOR_BUDGET_CEILING", 1000)
     editor = AsyncMock()
     monkeypatch.setattr(memory_tasks, "edit", editor)
-    with pytest.raises(memory_tasks.EditorError, match="context_limit"):
-        await memory_tasks.process(chat, event, chat.store)
-    with pytest.raises(memory_tasks.EditorDeferred):
-        await memory_tasks.process(chat, event, chat.store)
+    from mica.agents.analysis import observability
+
+    reports = AsyncMock()
+    monkeypatch.setattr(observability, "report", reports)
+    await memory_tasks.process(chat, event, chat.store)
+    record = await chat.repository.get_connector_state("claude-event:" + event)
+    assert record["memory_editor_done"] and record["memory_skipped"] == "context_limit"
+    assert "memory_due" not in record and "memory_pending" not in record
+    assert not memory_tasks.eligible(chat, record)  # Maintenance never redispatches it.
+    assert [c.args[1] for c in reports.await_args_list] == ["memory_editor_failed"]
+    assert reports.await_args.kwargs == {"unit": "context-limit"}
+    await memory_tasks.process(chat, event, chat.store)
+    assert reports.await_count == 1
     editor.assert_not_awaited()
-    assert "reason=context_limit" in caplog.text and "PRIVATE" not in caplog.text
+    assert "outcome=skipped:context_limit" in caplog.text and "PRIVATE" not in caplog.text
     assert "changes" not in json.loads(chat.store.get(key)[0])
 
 

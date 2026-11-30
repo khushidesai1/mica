@@ -793,6 +793,15 @@ class Installer:
             canonicalize_name(d.metadata["Name"]): d
             for d in importlib.metadata.distributions(path=[str(p) for p in reversed(paths)])
         }
+
+        def modules(dist: importlib.metadata.Distribution) -> set[str]:
+            # An empty top_level.txt still splits into a blank line; it names no module.
+            top = [line.strip() for line in (dist.read_text("top_level.txt") or "").splitlines()]
+            candidates = [line for line in top if line] or [
+                str(f).split("/")[0].removesuffix(".py") for f in dist.files or ()
+            ]
+            return {n for n in candidates if n.isidentifier() and n != "__pycache__"}
+
         imports: set[str] = set()
         for spec in request.specs:
             name = canonicalize_name(Requirement(spec).name)
@@ -800,10 +809,21 @@ class Installer:
                 imports.update(known[name])
                 continue
             dist = distributions.get(name)
-            top = (dist.read_text("top_level.txt") or "") if dist else ""
-            candidates = top.splitlines() or (
-                [str(f).split("/")[0].removesuffix(".py") for f in dist.files or ()] if dist else []
-            )
-            modules = {n for n in candidates if n.isidentifier() and n != "__pycache__"}
-            imports.update(modules or {name.replace("-", "_")})
+            if dist is None:
+                imports.add(name.replace("-", "_"))
+                continue
+            found = modules(dist)
+            if not found:
+                # An alias distribution (python-igraph for igraph) ships no code of its own.
+                # Check what its unconditional requirements provide instead of guessing a
+                # module from the distribution name.
+                for value in dist.requires or ():
+                    requirement = Requirement(value)
+                    if requirement.marker and not requirement.marker.evaluate({"extra": ""}):
+                        continue
+                    target = distributions.get(canonicalize_name(requirement.name))
+                    if target is not None:
+                        found |= modules(target)
+            # Nothing importable to name: the verified installation is the only check.
+            imports.update(found)
         return tuple(sorted(imports))

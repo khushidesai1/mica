@@ -64,7 +64,8 @@ In Slack, a request for several transfers can create a durable [task queue](task
 Each sample retains its own source preview, private approval and verification. You can also
 request dependent work, such as segmentation after each transfer and a report after the analyses.
 Waiting for transfer capacity does not expire an unstarted inventory or an already confirmed
-transfer. An unanswered preview still expires after 30 minutes; the controller rechecks the
+transfer. An unanswered preview expires after 24 hours (`AGENT_TRANSFER_PREVIEW_SECONDS`), and
+its card shows the date and time. The controller rechecks the
 connection, project access and destination markers before submission.
 
 Mica inventories the requested sample using your connection, then privately sends a preview

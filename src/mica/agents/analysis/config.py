@@ -197,6 +197,8 @@ class Settings(BaseSettings):
     transfer_port: int = Field(default=22, ge=1, le=65535)
     transfer_host_key: str = ""
     transfer_max_disk_gb: int = Field(default=2048, ge=50, le=10000)
+    # An approval binds the exact plan and is rechecked at submission and at copy start.
+    transfer_preview_seconds: int = Field(default=86400, ge=300, le=604800)
     # Read-only SFTP listing and request status for the conversation model.
     transfer_browse: bool = True
     transfer_image: str = ""
