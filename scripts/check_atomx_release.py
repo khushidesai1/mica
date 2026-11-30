@@ -246,6 +246,28 @@ async def check():
         assert "gs://fixture-bucket/project/raw/sample/" in str(blocks)
         assert "sample/sample/" not in str(blocks)
         print("ATOMX_CONTEXT_PROPOSAL_AND_SAMPLE_PATHS_VERIFIED (offline)")
+        # The control plane lists SFTP folders itself: its image needs the packaged
+        # playbook and the SFTP client, and must offer the read tools only when enabled.
+        import paramiko
+
+        from mica.agents.analysis import conversation, conversation_skills, transfer_browse
+        from mica.agents.analysis.config import Settings as AgentSettings
+
+        assert paramiko.SSHClient and paramiko.RejectPolicy
+        skill = conversation_skills.load(transfer_browse.SKILL)
+        assert "propose_transfer" in skill["body"] and "browse_atomx" in skill["body"]
+        enabled = AgentSettings(_env_file=None, transfers_enabled=True)
+        offered = {t["name"] for t in conversation.tools_for(True, enabled)}
+        assert set(transfer_browse.TOOLS) <= offered
+        disabled = AgentSettings(_env_file=None, transfers_enabled=True, transfer_browse=False)
+        assert not set(transfer_browse.TOOLS) & {
+            t["name"] for t in conversation.tools_for(True, disabled)
+        }
+        tree = transfer_browse.list_tree(
+            type("Empty", (), {"listdir_attr": staticmethod(lambda path: [])})(), "/", 1
+        )
+        assert tree["complete"] and tree["folders"] == []
+        print("ATOMX_READ_TOOLS_AND_PLAYBOOK_PACKAGED (offline)")
     source = Path("/workspace/tools/atomx_transfer")
     installed = Path(cli.__file__).parent
     for path in [*source.glob("*.py"), *source.glob("scripts/*.sh")]:

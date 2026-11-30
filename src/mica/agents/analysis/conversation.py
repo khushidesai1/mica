@@ -29,6 +29,7 @@ from . import (
     thread_history,
     tiers,
     toolkit_catalog,
+    transfer_browse,
 )
 from .cloud_access_config import CloudAccessProposal
 from .config import Settings
@@ -283,6 +284,8 @@ MODELS: dict[str, type[BaseModel]] = {
     "read_sources": Sources,
     "start_worker": Worker,
     "propose_transfer": TransferRequest,
+    transfer_browse.BROWSE: transfer_browse.Browse,
+    transfer_browse.STATUS: transfer_browse.Status,
     "task_queue": task_graph.Call,
     "propose_command": command_intent.Proposal,
 }
@@ -342,9 +345,18 @@ def tools_for(
         }
         for name, model in MODELS.items()
         if (name == "no_reply" and not addressed)
-        or (allowed and name not in {"request_access", "request_cloud_access", "no_reply"})
+        or (allowed and name not in {
+            "request_access", "request_cloud_access", "no_reply", *transfer_browse.TOOLS,
+        })
         or (not allowed and name in {"propose_command", "request_access"})
     ]
+    if allowed and settings and transfer_browse.enabled(settings):
+        # Not strict: small local schemas must not add to the provider's grammar budget.
+        result.extend({
+            "name": name, "strict": False,
+            "description": transfer_browse.DESCRIPTIONS[name],
+            "input_schema": strict_schema(MODELS[name]),
+        } for name in transfer_browse.TOOLS)
     if settings and settings.cloud_access:
         result.append({
             "name": "request_cloud_access", "strict": True,
@@ -526,6 +538,11 @@ async def run(
         tool_specs = [t for t in tool_specs if t["name"] not in {
             backchannel.TOOL, "propose_gcs_operations", "task_queue", "propose_transfer",
         }]
+    if (record.get("private_contribution") or record.get("ambient")
+            or not transfer_browse.private_context(bridge, record, grant)):
+        # Export names and personal request history stay out of shared conversations
+        # and unattended turns.
+        tool_specs = [t for t in tool_specs if t["name"] not in transfer_browse.TOOLS]
     if record.get("workflow_parent"):
         tool_specs = [t for t in tool_specs if t["name"] in {
             "list_folders", "view_files", "read_sources", "start_worker", "project_backchannel"
@@ -818,6 +835,7 @@ async def run(
                     backchannel.TOOL: "Checking project coordination…",
                     "start_worker": "Preparing the requested computation…",
                     "propose_transfer": "Preparing the transfer request…",
+                    **transfer_browse.TITLES,
                     "task_queue": "Updating the task queue…",
                     "propose_gcs_operations": "Preparing file changes for approval…",
                     "propose_command": "Checking the requested operation…",
@@ -884,6 +902,10 @@ async def run(
                         )
                         result = await asyncio.to_thread(
                             inventory, uris, settings, event_id=event_id
+                        )
+                    elif isinstance(value, (transfer_browse.Browse, transfer_browse.Status)):
+                        result = await transfer_browse.run(
+                            bridge, storage, current, record, value
                         )
                     elif isinstance(value, Views):
                         selected = [

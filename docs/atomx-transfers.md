@@ -35,6 +35,31 @@ slash is optional. If nothing matches, the private notice lists the export and s
 search saw. If several match, it lists them and asks you to name one, for example
 `transfer "Slide 1" from /TMA37_05_11_2026_22_59_07_541 as TMA37`.
 
+## Asking what is on AtoMx and what happened
+
+In a private conversation, Mica can look before it proposes. `browse_atomx` lists folders on
+the SFTP server with your saved login: names, sizes and dates only, never file contents.
+`transfer_status` reads your own requests in the project: state, progress, approval deadline,
+the failed step, the destination's current marker state and the last message Mica sent you.
+Mica uses these to answer questions such as "which TMAs are in this export?" without starting
+a transfer, to pick the slide folder when its name differs from the sample name (`TMA38` held
+as `Columbia_TMA_38_3`), and to explain a failed or expired request from its record.
+
+Both tools are read-only and return to the model; neither starts, approves or changes a
+transfer. The approval card is still the only way to copy data. They are offered only in a
+direct message or a private email thread, never in a shared channel, an unattended ambient
+turn or a private pull-request thread. One listing is bounded to 60 folder listings, 600 folder
+rows and 40 seconds, and marks anything it did not list. Folder and file names are treated as
+untrusted data. The model's guidance is the packaged `atomx-transfer` playbook
+(`src/mica/agents/analysis/skills/atomx-transfer/SKILL.md`), handed over with the first
+transfer read of a turn. Set `AGENT_TRANSFER_BROWSE=false` to remove both tools and restore
+the previous guidance without a new image.
+
+Browsing runs in the control plane, which already decrypts saved logins to hand them to
+transfer workers. It connects with the same pinned host key, password authentication and
+strict host checking, clears the decrypted login when the listing returns, and logs counts
+and timing only. A rejected login marks the connection invalid, as a worker login failure does.
+
 In Slack, a request for several transfers can create a durable [task queue](task-queues.md).
 Each sample retains its own source preview, private approval and verification. You can also
 request dependent work, such as segmentation after each transfer and a report after the analyses.

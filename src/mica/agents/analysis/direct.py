@@ -1022,14 +1022,9 @@ async def handle(
         decision = conversation.Decision.model_validate(saved)
     else:
         await bridge.notify(event_id, record, "replying", "Mica is thinking")
-        private_transfer_context = grant.private
-        if surface.is_email(record):
-            from mica.connectors.gmail_client import is_own
+        from . import transfer_browse
 
-            private_transfer_context = private_transfer_context and all(
-                email == grant.email or is_own(email, bridge.app)
-                for email in record["payload"].get("_email", {}).get("recipients", [])
-            )
+        private_transfer_context = transfer_browse.private_context(bridge, record, grant)
         model_context = {
             **message_context(record),
             "active_work": record.get("active_work"),
