@@ -199,6 +199,8 @@ class Settings(BaseSettings):
     transfer_max_disk_gb: int = Field(default=2048, ge=50, le=10000)
     # An approval binds the exact plan and is rechecked at submission and at copy start.
     transfer_preview_seconds: int = Field(default=86400, ge=300, le=604800)
+    # Read-only SFTP listing and request status for the conversation model.
+    transfer_browse: bool = True
     transfer_image: str = ""
     transfer_service_account: str = ""
     transfer_projects: dict[str, TransferProject] = Field(default_factory=dict)

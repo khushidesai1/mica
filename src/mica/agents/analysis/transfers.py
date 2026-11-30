@@ -43,37 +43,33 @@ TERMINAL = {"done", "failed", "cancelled", "expired"}
 ACTIVE = {"inventory", "submitting", "running", "cancelling"}
 
 
+# Artifacts are not trusted message text. Keep these vocabularies in sync with the
+# standalone transfer tool; the API does not depend on its network adapters.
+FAILURE_STEPS = frozenset({
+    "config", "bootstrap", "sftp_auth", "sftp_listing", "staging", "upload", "verify", "markers",
+})
+FAILURE_CLASSES = frozenset({
+    "AuthenticationException", "SSHException", "GoogleAPICallError", "InterruptedError",
+    "TimeoutError", "PermissionError", "FileNotFoundError", "OSError", "KeyError", "TypeError",
+    "ValueError", "RuntimeError", "UnknownError",
+})
+BROWSE_GUIDE = (
+    "When transfer_status and browse_atomx are offered (private conversations), call them "
+    "before proposing or explaining a transfer: transfer_status for existing requests, "
+    "failures and approval deadlines, browse_atomx for what is on the server. The first "
+    "result includes the transfer playbook. Pass "
+    "propose_transfer the exact export folder and slide folder you saw, with as_sample for "
+    "the bucket folder name; infer destinations from project documents, earlier requests "
+    "or list_folders. Answer questions about the server from browse_atomx without "
+    "starting a transfer. Only the private approval card starts a copy. In a shared "
+    "channel the read tools are unavailable and propose_transfer finds the sample itself."
+)
+
+
 def failure_notice(result: dict[str, Any]) -> str:
-    # Artifacts are not trusted message text. Keep these vocabularies in sync with the
-    # standalone transfer tool; the API does not depend on its network adapters.
-    steps = {
-        "config",
-        "bootstrap",
-        "sftp_auth",
-        "sftp_listing",
-        "staging",
-        "upload",
-        "verify",
-        "markers",
-    }
-    classes = {
-        "AuthenticationException",
-        "SSHException",
-        "GoogleAPICallError",
-        "InterruptedError",
-        "TimeoutError",
-        "PermissionError",
-        "FileNotFoundError",
-        "OSError",
-        "KeyError",
-        "TypeError",
-        "ValueError",
-        "RuntimeError",
-        "UnknownError",
-    }
     step, error = result.get("step"), result.get("error_class")
-    if isinstance(step, str) and step in steps:
-        detail = f" ({error})" if isinstance(error, str) and error in classes else ""
+    if isinstance(step, str) and step in FAILURE_STEPS:
+        detail = f" ({error})" if isinstance(error, str) and error in FAILURE_CLASSES else ""
         return f"AtoMx job failed during {step}{detail}. Request a new preview before retrying."
     return "AtoMx job failed. Request a new preview before retrying."
 
@@ -1037,6 +1033,7 @@ class Transfers:
                     rows.append(row)
         return {
             **capability,
+            **({"guide": BROWSE_GUIDE} if self.settings.transfer_browse else {}),
             "available": True,
             "reason": (
                 "Uses your personal connection and destinations proposed from project context. "
