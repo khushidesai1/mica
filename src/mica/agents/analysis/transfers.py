@@ -655,7 +655,10 @@ class Transfers:
         TransferRequest(sample=item["sample"], export_root=item["export_root"], as_sample=target)
         marker_values = await self.available(p)
         login = await self.login(p["requested_by"])
-        p.update(preview=item, expires=time.time() + 1800, login_version=login["version"])
+        p.update(
+            preview=item, expires=time.time() + self.settings.transfer_preview_seconds,
+            login_version=login["version"],
+        )
         await self.transition(p, "preview", delay=300)
         text = (
             f"Transfer AtoMx folder *{escape(item['sample'])}* as *{escape(target)}* from "

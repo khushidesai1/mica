@@ -116,7 +116,10 @@ def blocks(
     result: list[dict[str, Any]]
     if state == "preview" and preview:
         source = f"{preview['export_root']} / {preview['run_folder']}"
-        deadline = datetime.fromtimestamp(float(p["expires"]), UTC).strftime("%H:%M UTC")
+        # A day-long approval window needs its date, not just a clock time.
+        deadline = datetime.fromtimestamp(float(p["expires"]), UTC).strftime(
+            "%b %d, %H:%M UTC"
+        )
         result = [
             {"type": "header", "text": {"type": "plain_text", "text": "Approve AtoMx transfer"}},
             {"type": "section", "fields": [

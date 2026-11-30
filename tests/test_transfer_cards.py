@@ -5,6 +5,7 @@ import copy
 import hashlib
 import json
 import time
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 from urllib.parse import urlencode
@@ -80,6 +81,33 @@ async def test_approval_shows_exact_source_destinations_and_buttons_without_link
     assert [b["text"]["text"] for b in buttons] == ["Approve transfer", "Cancel transfer"]
     assert all("url" not in b for b in buttons)
     assert not any(k.startswith("atomx-link:") for k in service.repo.connector_state)
+
+
+async def test_preview_stays_approvable_for_a_day_and_shows_its_date(transfer):
+    # Two real TMA38 previews expired unapproved 30 minutes after a 15-minute inventory.
+    service, p = transfer
+    p.update(state="inventory", expires=time.time() + 60)
+    p.pop("preview")
+    service.login = AsyncMock(return_value={
+        "status": "valid", "version": "revision", "username": "your personal account",
+        "saved_by": OWNER, "saved_at": 1.0,
+    })
+    before = time.time()
+    await service.preview(p, {"samples": [{
+        "sample": "Slide 1", "as_sample": "TMA37", "export_root": "/export", "matched": True,
+        "run_folder": "run-1", "n_files": 1234, "total_bytes": 1234000000,
+        "plan_fingerprint": "verified",
+    }]})
+    assert p["state"] == "preview"
+    assert before + 86400 <= p["expires"] <= time.time() + 86400
+    card = json.dumps(transfer_cards.blocks(p, "Review", ("confirm", "cancel")))
+    deadline = datetime.fromtimestamp(p["expires"], UTC).strftime("%b %d, %H:%M UTC")
+    assert "Approve by " + deadline in card
+    # The window is still enforced: an expired card cannot start a transfer.
+    p["expires"] = time.time() - 1
+    await service.save(p)
+    with pytest.raises(ValueError, match="expired"):
+        await service.confirm(p["id"], OWNER)
 
 
 async def test_full_long_paths_remain_literal_and_reviewable(transfer):
