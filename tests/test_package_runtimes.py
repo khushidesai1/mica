@@ -26,7 +26,12 @@ from mica.agents.analysis.runtime_install import (
     RuntimeRecord,
 )
 from mica.agents.analysis.runtime_network import WheelMirror
-from mica.agents.analysis.runtime_policy import POLICY_VERSION, RuntimePolicyError, normalize
+from mica.agents.analysis.runtime_policy import (
+    POLICY_VERSION,
+    PackageRequest,
+    RuntimePolicyError,
+    normalize,
+)
 from mica.agents.analysis.runtime_sdist import SourceDistribution, extract_source
 from mica.agents.analysis.runtime_store import PREFIX, RuntimeStore, encode
 from mica.agents.analysis.runtime_tools import RuntimeManager, ensure_tool
@@ -771,3 +776,49 @@ def test_mirror_shutdown_joins_downloads_before_scratch_cleanup(tmp_path, monkey
         assert stopped.is_set()
         assert not list(mirror.root.glob("*.tmp"))
         assert request.result().status_code == 502
+
+
+def installed(site: Path, name: str, version: str = "1.0.0", *, top_level: str | None = None,
+              requires: tuple[str, ...] = (), record: tuple[str, ...] = ()) -> None:
+    """Write the installed-distribution metadata that import-name discovery reads."""
+    info = site / f"{name.replace('-', '_')}-{version}.dist-info"
+    info.mkdir(parents=True)
+    (info / "METADATA").write_text(
+        f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n"
+        + "".join(f"Requires-Dist: {value}\n" for value in requires)
+    )
+    if top_level is not None:
+        (info / "top_level.txt").write_text(top_level)
+    for path in record:  # Installed-file discovery ignores RECORD rows missing from disk.
+        (site / path).parent.mkdir(parents=True, exist_ok=True)
+        (site / path).write_text("")
+    (info / "RECORD").write_text(
+        "".join(f"{path},,\n" for path in (*record, f"{info.name}/METADATA"))
+    )
+
+
+def test_alias_distribution_is_checked_through_the_package_it_requires(settings, tmp_path):
+    # python-igraph 1.0.0 ships only metadata: an empty top_level.txt and a pin on igraph.
+    # Guessing "python_igraph" failed every runtime that requested it, for 24 hours each.
+    site = tmp_path / "runtime/lib/python3.12/site-packages"
+    installed(site, "python-igraph", top_level="\n", requires=(
+        "igraph==1.0.0", 'cairocffi>=1.2.0; extra == "plotting"',
+    ))
+    installed(site, "igraph", top_level="igraph\n", record=("igraph/__init__.py",))
+    installed(site, "cairocffi", top_level="cairocffi\n")
+    request = PackageRequest(specs=("python-igraph",))
+    assert Installer(settings).import_names(request, tmp_path / "runtime") == ("igraph",)
+
+
+def test_import_names_follow_installed_metadata_before_guessing(settings, tmp_path):
+    site = tmp_path / "runtime/lib/python3.12/site-packages"
+    installed(site, "scikit-learn", top_level="sklearn\n")
+    installed(site, "six", record=("six.py", "__pycache__/six.cpython-312.pyc"))
+    installed(site, "metadata-only", top_level="")
+    names = Installer(settings).import_names(
+        PackageRequest(specs=("scikit-learn>=1.5", "six", "metadata-only", "not-installed")),
+        tmp_path / "runtime",
+    )
+    # A distribution that names no module is validated by its installation alone; only a
+    # distribution absent from the runtime keeps the name-derived import.
+    assert names == ("not_installed", "six", "sklearn")
