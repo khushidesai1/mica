@@ -75,6 +75,7 @@ FAILED_TURN_PATHS = ("open.md", "lessons.md")
 EDITOR_VERSION = 3
 EDITOR_ATTEMPTS = 3
 EDITOR_RETRY_SECONDS = 3600
+EDITOR_BUDGET_CEILING = 128000  # The largest configurable editor context.
 EditorReason = Literal[
     "incomplete_output", "output_limit", "invalid_schema", "missing_thread", "unsupported_path",
     "unseen_file", "failed_turn_path", "context_limit", "file_limit", "invalid_file",
@@ -93,6 +94,21 @@ class EditorError(ValueError):
 
 class EditorDeferred(RuntimeError):
     """Keep the save pending without making another model call during cooldown."""
+
+
+def editor_budget(
+    snapshot: project_memory.Snapshot, configured: int, required: tuple[str, ...],
+) -> int:
+    """Hold every required file whole, so a save never retries an input that cannot fit.
+
+    Required files are complete documents within their own size caps. A configured budget
+    smaller than those caps would otherwise fail identically on every redispatch.
+    """
+    needed = memory_reads.chars({
+        path: snapshot.files[path].text
+        for path in dict.fromkeys(required) if path in snapshot.files
+    })
+    return min(EDITOR_BUDGET_CEILING, max(configured, needed))
 
 
 def editor_files(
@@ -229,7 +245,8 @@ async def editor_proposal(
         required = FAILED_TURN_PATHS if failed else (
             "open.md", *cached.get("editor_required", []), "INDEX.md",
         )
-        selected = editor_files(base, bridge.settings.memory_editor_chars, required=required)
+        budget = editor_budget(base, bridge.settings.memory_editor_chars, required)
+        selected = editor_files(base, budget, required=required)
         context["files"] = (
             {p: text for p, text in selected.items() if p in FAILED_TURN_PATHS}
             if failed else selected
@@ -246,7 +263,7 @@ async def editor_proposal(
         changes = dict(await edit(
             bridge.app.anthropic_api_key.get_secret_value(),
             bridge.settings.memory_model or bridge.settings.model, context,
-            snapshot=base, budget=bridge.settings.memory_editor_chars,
+            snapshot=base, budget=budget,
         ))
         validate_changes(bridge, changes)
         # An omitted repair means the latest file already covers (or supersedes)
@@ -448,10 +465,29 @@ async def process(bridge: BatchBridge, event_id: str, storage: Storage) -> None:
                     await asyncio.to_thread(storage.put, cache_key, json.dumps(cached).encode())
             if "changes" not in cached:
                 stage = "editor"
-                await editor_proposal(
-                    bridge, backend, grant.project_id, event_id, record["thread_key"],
-                    storage, cache_key, cached,
-                )
+                try:
+                    await editor_proposal(
+                        bridge, backend, grant.project_id, event_id, record["thread_key"],
+                        storage, cache_key, cached,
+                    )
+                except EditorError as exc:
+                    if exc.reason != "context_limit":
+                        raise
+                    # Required files exceed even the largest editor context, so the same
+                    # input fails on every redispatch. Record it once and stop retrying;
+                    # the cached source stays available for an operator.
+                    reason, outcome = exc.reason, "skipped:context_limit"
+                    from . import observability
+
+                    await observability.report(
+                        bridge, "memory_editor_failed", event_id, record, unit="context-limit"
+                    )
+                    await bridge.repository.patch_connector_state(
+                        f"claude-event:{event_id}",
+                        {"memory_editor_done": True, "memory_skipped": "context_limit"},
+                        remove=("memory_pending", "memory_due"),
+                    )
+                    return
                 if record["status"] == "failed":
                     cached["rejected"] = {
                         p: "Failed-turn path is not allowed"
@@ -588,7 +624,8 @@ async def process(bridge: BatchBridge, event_id: str, storage: Storage) -> None:
                 bridge, "memory_editor_failed", event_id, record or {}, unit=claim.token
             )
         project_memory.log_event(
-            logging.WARNING if outcome.startswith("failed:") else logging.INFO,
+            logging.WARNING
+            if outcome.startswith(("failed:", "skipped:context_limit")) else logging.INFO,
             "memory_editor event=%s outcome=%s stage=%s reason=%s",
             event_id,
             outcome,
