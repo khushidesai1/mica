@@ -117,9 +117,12 @@ The conversational editor has its own `AGENT_MEMORY_EDITOR_CHARS=32000` file bud
 separate from router context. It reserves the complete `open.md`, required repair paths and
 titled index, then includes core files that fit. Other entries are read on demand. Before creating
 a topic, the model reads entries that may already cover it and corrects them instead.
-Failed turns receive only the pending-work file and have no read tool. Existing files may be
-replaced only when their complete contents were supplied or successfully read. Oversized
-required files remain pending with a `context_limit` diagnostic rather than being truncated.
+Failed turns receive only the pending-work and lessons files and have no read tool. Existing
+files may be replaced only when their complete contents were supplied or successfully read.
+Required files are never truncated: when they exceed the configured budget, that save's budget
+grows to hold them whole, up to 128,000 characters. Required files beyond that ceiling end the
+save with a recorded `context_limit` skip and one failure report; it is not redispatched, and
+its cached source is retained.
 
 The editor and compaction share one read loop: at most two rounds of `read_memory_files`,
 up to eight paths per round, then the final tool is forced. Reads use the cached base snapshot
