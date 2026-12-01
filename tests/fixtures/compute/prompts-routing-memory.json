@@ -465,6 +465,10 @@
           "as_sample": {
             "type": "string"
           },
+          "run_folder": {
+            "description": "Exact timestamped run folder under the slide's DecodedFiles folder, as seen in browse_atomx or a preview (nested runs keep their parent: parent/run). Empty uses the newest run.",
+            "type": "string"
+          },
           "destination": {
             "description": "Proposed raw-data gs:// folder inferred from project context. Prefer the parent base; a final folder ending in as_sample or sample is also accepted. The preview appends that sample folder exactly once and requires approval.",
             "type": "string"
@@ -478,6 +482,7 @@
           "sample",
           "export_root",
           "as_sample",
+          "run_folder",
           "destination",
           "additional_destination"
         ],
@@ -550,6 +555,10 @@
               "as_sample": {
                 "type": "string"
               },
+              "run_folder": {
+                "description": "Exact timestamped run folder under the slide's DecodedFiles folder, as seen in browse_atomx or a preview (nested runs keep their parent: parent/run). Empty uses the newest run.",
+                "type": "string"
+              },
               "destination": {
                 "description": "Proposed raw-data gs:// folder inferred from project context. Prefer the parent base; a final folder ending in as_sample or sample is also accepted. The preview appends that sample folder exactly once and requires approval.",
                 "type": "string"
@@ -563,6 +572,7 @@
               "sample",
               "export_root",
               "as_sample",
+              "run_folder",
               "destination",
               "additional_destination"
             ],

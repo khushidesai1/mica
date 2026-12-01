@@ -423,7 +423,7 @@ async def test_loose_match_previews_and_pulls_the_atomx_folder_into_the_requeste
     with pytest.raises(ValueError) as miss:
         await service.preview(await service.pending(eid), inventory(export_tree({"TMA38": run})))
     assert "/MyExport`: TMA38" in str(miss.value)
-    assert "transfer <slide folder> from" in str(miss.value)
+    assert "Tell me which export and slide folder to use." in str(miss.value)
     two = export_tree({"tma37": run, "tma_37": run})
     with pytest.raises(ValueError, match="matches several AtoMx folders"):
         await service.preview(await service.pending(eid), inventory(two))
@@ -472,3 +472,75 @@ def test_hand_named_atomx_folder_needs_a_safe_bucket_name():
         TransferRequest(sample="Slide 1")
     with pytest.raises(ValueError, match="single AtoMx folder"):
         TransferRequest(sample="a/b", as_sample="TMA37")
+
+
+async def test_ambiguous_check_saves_candidates_and_a_recent_inventory_serves_the_reply(
+    connections, tmp_path, monkeypatch
+):
+    from test_atomx_engine import MemoryBucket, export_tree
+
+    from mica.agents.analysis import project_memory, transfer_browse, transfers
+    from mica.agents.analysis.access import Grant
+    from mica.agents.analysis.registry import Registry
+    from mica.agents.analysis.storage import LocalStorage
+    from tools.atomx_transfer import core
+
+    store = LocalStorage(tmp_path)
+    registry = Registry(store)
+    pid = registry.update(
+        "create", A, "create", lambda d: d.create(A, "test", "gs://lab-data/processed")
+    )
+    grant = Grant(A, True, {}, registry.load(), pid, True, "EMAIL:thread")
+    connections.app.slack_agent_image = "worker@sha256:" + "a" * 64
+    connections.app.batch_service_account = "worker@example.com"
+    settings = Settings(
+        _env_file=None, transfers_enabled=True, transfer_host_key="ssh-rsa fake",
+        write_service_account="writer@example.com", write_allowed_prefixes="gs://lab-data/",
+    )
+    bridge = SimpleNamespace(app=connections.app, settings=settings, repository=connections.repo)
+    service = transfers.Transfers(bridge, store)
+    service.schedule, service.notify = AsyncMock(), AsyncMock()
+    monkeypatch.setattr(transfers, "GCSStorage", lambda bucket: store)
+    monkeypatch.setattr(project_memory.GitHubMemory, "read", AsyncMock(return_value=None))
+    jobs: list[str] = []
+    client = SimpleNamespace(create_job=lambda **kw: jobs.append(kw["job_id"]))
+    monkeypatch.setattr(transfers.batch_v1, "BatchServiceClient", lambda: client)
+    await service.connections.save(A, "", "private-login", "private-password")
+    record = {"payload": {"team_id": "EMAIL", "event": {
+        "user": "u", "channel": "D1", "ts": "1", "text": "to gs://lab-data/import/raw"}}}
+
+    async def request(eid: str, **fields: str) -> dict:
+        await service.request(grant, record, eid, TransferRequest(**fields))
+        return await service.pending(eid)
+
+    first = await request("1" * 32, sample="TMA37")
+    await service.advance(first)
+    first = await service.pending("1" * 32)
+    assert len(jobs) == 1
+    run = "20261019_103117_S1"
+    found = core.inventory(export_tree({"tma37": run, "tma_37": run}), MemoryBucket(), {
+        "sample": "TMA37", "requested_by": A, "login_saved_by": A})
+    store.put(f"tasks/transfers/{first['job_run']}/inventory-result.json",
+              json.dumps({"status": "done", "inventory": found}).encode())
+    with pytest.raises(ValueError, match="Tell me which one to use") as several:
+        await service.preview(first, found)
+    assert "transfer " not in str(several.value)
+    await service.transition(first, "failed")
+    row = await transfer_browse.describe(service, first, detailed=False)
+    assert [c["sample"] for c in row["candidates"]] == ["tma37", "tma_37"]
+    assert row["candidates"][0]["runs"] == [run]
+
+    # The reply names one candidate: the saved check serves it without another job.
+    chosen = await request("2" * 32, sample="tma_37", as_sample="TMA37", export_root="/MyExport")
+    assert (chosen["state"], chosen["reused_inventory_from"], len(jobs)) == (
+        "preview", "1" * 32, 1)
+    assert "*tma_37* as *TMA37*" in chosen["preview_text"]
+    assert (await request("3" * 32, sample="TMA99"))["state"] == "prepare"
+    settings.transfer_inventory_reuse_seconds = 0
+    assert (await request("4" * 32, sample="tma37", as_sample="TMA37"))["state"] == "prepare"
+
+    await service.confirm("2" * 32, A)
+    await service.submit(await service.pending("2" * 32), "pull")
+    pull = await service.pending("2" * 32)
+    sent = json.loads(store.get(f"tasks/transfers/{pull['job_run']}/pull-request.json")[0])
+    assert (sent["sample"], sent["run_folder"]) == ("tma_37", run)

@@ -750,3 +750,17 @@ def test_explicit_export_folder_limits_the_search():
     remote.data.update(export_tree({"TMA37": RUN}, "/Other").data)
     [item] = search(remote, export_root="/Other")["samples"]
     assert item["export_root"] == "/Other"
+
+
+def test_explicit_run_is_planned_listed_and_pinned():
+    old, new = "20260101_000000_S1", "20260201_000000_S1"
+    remote = export_tree({"tma37": old})
+    remote.data.update({k.replace(old, new): v for k, v in remote.data.items() if old in k})
+    assert core.plan(remote, ROOT, "tma37", "TMA37")[0] == new
+    assert core.plan(remote, ROOT, "tma37", "TMA37", run=old)[0] == old
+    with pytest.raises(ValueError, match="Run folder not found"):
+        core.plan(remote, ROOT, "tma37", "TMA37", run="20250101_000000_S9")
+    entry = search(remote, run_folder=old)["samples"][0]
+    assert (entry["run_folder"], entry["runs"]) == (old, [new, old])
+    missing = search(remote, run_folder="nope")["samples"][0]
+    assert missing["problem"] == "Run folder not found"

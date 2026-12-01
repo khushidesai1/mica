@@ -16,7 +16,9 @@ connections are managed through the private connection form.
 - `browse_atomx`: folder metadata on the SFTP server with the requester's saved login.
 - `list_folders`: the project bucket, for destination layout and existing sample folders.
 - `propose_transfer`: ends your turn and starts the file check for one sample. The card
-  follows in roughly 10 to 15 minutes; `transfer_status` then shows its `approve_by` deadline.
+  follows in roughly 10 to 15 minutes, or within a minute when this requester's file check from
+  the last hour already covers that exact export, slide and run. `transfer_status` then shows
+  its `approve_by` deadline.
 - `task_queue`: several samples, or work that depends on a transfer.
 
 The read tools work only in a private conversation. In a shared channel, say so and offer to
@@ -33,7 +35,9 @@ continue in a direct message; `propose_transfer` still works there and finds the
   `_29_11_2026_16_40_50_889`. One export can hold many slides.
 - Slide folders are typed by hand. The same sample can be `TMA38`, `Columbia_TMA_38_3`,
   `TMA561RNA` or `TMA71RNARepeat`. Read the names; do not expect an exact match.
-- Run folders start with a timestamp. The transfer uses the latest one.
+- Run folders start with a timestamp. The transfer uses the newest one unless you pass
+  `run_folder`. Use it when the user asks for an earlier or specific run; give the folder name
+  exactly as listed (`parent/run` when the run is nested one level down).
 - A slide is transferable when it has a run folder under `DecodedFiles` and a folder of the same
   name under `flatFiles`.
 - Flat files, `Morphology2D` and the channel dictionary go to the raw folder. Other run files
@@ -73,11 +77,11 @@ Read `transfer_status`, then say what happened in plain words and what you will 
 
 | What the record shows | What it means | What to do |
 | --- | --- | --- |
-| "could not find" or "matches several" | The name-based search missed | Browse, then propose again with exact names |
+| "could not find" or "matches several" | The name-based search missed or was ambiguous | The record's `candidates` list what the check found (export, slide, runs, size, problem). Map the user's reply or the project's conventions to one candidate and propose again with its exact names; if none fits, browse |
 | `expired` | Nobody approved the card in time | Propose again; the plan is rechecked |
 | `done.txt` marker blocks it | The destination already holds a completed transfer | Compare with the server. Same export: nothing to do. A re-export: offer to move both old sample folders aside with `propose_gcs_operations`, then propose again |
 | `failed_step` `sftp_auth` | The saved login was rejected | Offer the private connection form |
-| `failed_step` `sftp_listing`, `staging` or `upload` | The connection or copy was interrupted | Propose again; files already verified are kept and rechecked |
+| `failed_step` `sftp_listing`, `staging` or `upload` | The connection or copy was interrupted | When the user wants a retry, propose the same transfer again; files already verified are kept and rechecked |
 | `failed_step` `verify` or `markers` | A file did not match after copying | Report it and do not retry without the user's decision |
 | `failed_step` `config` or `bootstrap` | A service problem | Say so; an operator needs to look |
 | state `preview` | The card is waiting | Give the `approve_by` time and point to the card |
