@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from test_analysis_batch import bridge  # noqa: F401
 from test_atomx_delivery import private_record  # noqa: F401
-from test_conversation_tools import Client, run, tool, turn  # noqa: F401
+from test_conversation_tools import Client, proposed, reply, tool, turn  # noqa: F401
 from test_gmail_intake import email_record, mail, signing  # noqa: F401
 from test_transfer_cards import OWNER, transfer  # noqa: F401
 
@@ -99,8 +99,8 @@ async def test_contextual_proposal_needs_no_literal_paths_or_guide_worker(turn, 
     sdk = Client(tool(
         "propose_transfer", sample="TMA37", destination="gs://lab-data/raw/TMA37/",
         additional_destination="gs://lab-data/additional_files/TMA37/",
-    ))
-    result = await run(turn, sdk)
+    ), reply("The transfer preview is on its way."))
+    result = await proposed(turn, sdk)
     assert result.route == "transfer"
     assert [s["tool"] for s in turn[2]["conversation_steps"]] == ["propose_transfer"]
     turn[0].test_client.create_job.assert_not_called()

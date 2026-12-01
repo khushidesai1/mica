@@ -23,6 +23,14 @@ Examples:
 | “Rename atlas to atlas-v2” | Requires private Slack confirmation. Both typed and natural email rename requests direct the user to Slack. |
 | “Revoke write access to atlas” | An authorized write administrator can preview and confirm without waiting for running computation. Later analysis still waits for that computation. |
 
+One message can carry several actions. The conversation model can run independent reads in
+parallel. Confirmation proposals (approval commands, GCS moves/deletes, transfers) don't end its
+turn: each becomes a deterministic child event in the same Slack thread, and that child posts its
+own card through the normal saved-decision path and rechecks the same user-supplied values. A
+message can request at most ten cards. Starting a worker, creating a task queue, access requests
+and handoff commands still end the turn. Email, ambient runs, queued tasks and turns sent while
+work is active keep the earlier single-proposal path.
+
 Changing a default data location validates the destination against the same bucket admission
 as project creation. It updates the registry, not just the brief, and affects every member.
 Existing conversations adopt the current location on their next request and reset the worker

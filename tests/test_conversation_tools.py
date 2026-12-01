@@ -74,6 +74,14 @@ def tool(name, **args):
     return "tool_use", [{"type": "tool_use", "id": "t1", "name": name, "input": args}]
 
 
+def tools(*calls):
+    """One response with several parallel tool calls."""
+    return "tool_use", [
+        {"type": "tool_use", "id": f"t{i}", "name": name, "input": args}
+        for i, (name, args) in enumerate(calls)
+    ]
+
+
 @pytest.fixture
 async def turn(bridge, monkeypatch):  # noqa: F811
     monkeypatch.setattr(conversation, "run", CONVERSATION_RUN)
@@ -81,6 +89,14 @@ async def turn(bridge, monkeypatch):  # noqa: F811
     record = await bridge.repository.get_connector_state(f"claude-event:{event_id}")
     grant = access.resolve(bridge.app, bridge.settings, bridge.store, record)
     return bridge, event_id, record, grant
+
+
+async def proposed(turn, client):
+    """Run a turn whose one confirmation proposal is handed to a child event."""
+    assert (await run(turn, client)).route == "reply"
+    (child,) = turn[2]["in_turn_children"]
+    saved = await turn[0].repository.get_connector_state(f"claude-event:{child}")
+    return conversation.Decision.model_validate(saved["direct_decision"])
 
 
 async def run(turn, client, **kwargs):
@@ -112,7 +128,7 @@ async def test_plain_reply_private_thinking_and_provider_settings(turn):
     assert decision.reply == "The answer."
     request = client.calls[0]
     assert request["thinking"] == {"type": "adaptive", "display": "updates"}
-    assert request["tool_choice"] == {"type": "auto", "disable_parallel_tool_use": True}
+    assert request["tool_choice"] == {"type": "auto"}
     assert request["fallbacks"] == "default"
     assert request["betas"] == [conversation.FALLBACK_BETA, conversation.PROGRESS_BETA]
     assert request["output_config"]["effort"] == "medium"
@@ -409,25 +425,53 @@ async def test_128_gib_gpu_request_explains_limit_without_downgrade_or_allocatio
     bridge.test_client.create_job.assert_not_called()
 
 
-async def test_transfer_is_terminal_and_durable(turn):
-    turn[2]["payload"]["event"]["text"] = "Transfer sample-7 to gs://lab-data/raw/"
-    client = Client(tool("propose_transfer", sample="sample-7"))
-    result = await run(turn, client)
-    assert result.route == "transfer" and result.transfer_request.sample == "sample-7"
-    assert turn[2]["conversation_steps"][0]["status"] == "terminal"
+MOVE = [{"action": "move", "source": "gs://lab-data/TMA1/",
+         "destination": "gs://lab-data/TMA1_old/"}]
 
 
-async def test_gcs_operations_are_terminal_proposals_not_execution(turn):
-    operations = [{"action": "move", "source": "gs://lab-data/TMA1/",
-                   "destination": "gs://lab-data/TMA1_old/"},
-                  {"action": "delete", "source": "gs://lab-data/obsolete.csv",
-                   "destination": ""}]
-    result = await run(turn, Client(tool("propose_gcs_operations", operations=operations)))
-    assert result.route == "storage"
-    assert [operation.model_dump() for operation in result.write_operations] == operations
-    assert turn[2]["conversation_steps"][0]["status"] == "terminal"
-    assert not turn[0].store.keys("write-access/operations")
-    turn[0].test_client.create_job.assert_not_called()
+async def test_confirmations_spawn_card_children_and_the_turn_continues(turn, monkeypatch):
+    bridge, event_id, record, _ = turn
+    record["payload"]["event"]["text"] = "Transfer sample-7 to gs://lab-data/raw/; archive TMA1"
+    monkeypatch.setattr(conversation, "inventory", Mock(return_value={"folders": []}))
+    bridge.resolve_data = Mock(return_value=(bridge.settings, None))
+    client = Client(
+        tools(("list_folders", {"paths": ["raw/"]}), ("propose_transfer", {"sample": "sample-7"}),
+              ("propose_gcs_operations", {"operations": MOVE})),
+        tool("propose_transfer", sample="sample-7"),  # A repeated proposal reuses its child.
+        reply("Both confirmations are on their way."),
+    )
+    assert (await run(turn, client)).route == "reply"
+    results = client.calls[1]["messages"][-1]["content"]
+    assert [r["tool_use_id"] for r in results] == ["t0", "t1", "t2"]
+    children = record["in_turn_children"]
+    saved = [await bridge.repository.get_connector_state(f"claude-event:{c}") for c in children]
+    assert [c["direct_decision"]["route"] for c in saved] == ["transfer", "storage"]
+    assert {c["proposal_parent"] for c in saved} == {event_id}
+    assert json.loads(results[1]["content"][0]["text"])["proposal_id"] == children[0]
+    assert not bridge.store.keys("write-access/operations")
+    bridge.test_client.create_job.assert_not_called()
+    record["in_turn_children"] = [f"{i:032x}" for i in range(conversation.IN_TURN_LIMIT)]
+    with pytest.raises(ValueError, match="At most"):
+        await conversation.propose_in_turn(
+            bridge, event_id, record, turn[3], "propose_transfer", {"sample": "TMA8"},
+            conversation.Decision(route="reply", reply="x"),
+        )
+
+
+async def test_busy_turns_and_mixed_turn_ending_calls_keep_the_terminal_path(turn):
+    record = turn[2]
+    worker = {"task": "Count rows in the requested CSV", "expected_hours": 0.5}
+    client = Client(
+        tools(("propose_command", {"operation": "projects"}), ("start_worker", worker)),
+        tool("start_worker", **worker),
+    )
+    assert (await run(turn, client)).route == "compute"
+    mixed = client.calls[1]["messages"][-1]["content"][1]
+    assert mixed["is_error"] and "alone" in mixed["content"]
+    record.pop("direct_decision")
+    record.update(active_work={"identity": ["x", None, False]}, conversation_steps=[])
+    result = await run(turn, Client(tool("propose_gcs_operations", operations=MOVE)))
+    assert result.route == "storage" and "in_turn_children" not in record
 
 
 async def test_no_project_exposes_only_command(turn):

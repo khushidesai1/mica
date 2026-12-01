@@ -65,6 +65,15 @@ async def real_loop(bridge, monkeypatch, client, body):
     return await bridge.repository.get_connector_state("claude-event:" + event)
 
 
+async def card_loop(bridge, monkeypatch, frame, body):
+    """One confirmation proposal: the turn continues to a reply; a child event posts the card."""
+    client = Client(frame, reply("The confirmation card is in this thread."))
+    parent = await real_loop(bridge, monkeypatch, client, body)
+    (child,) = parent["in_turn_children"]
+    assert await bridge.process(child, 0) == "complete"
+    return client, parent, await bridge.repository.get_connector_state("claude-event:" + child)
+
+
 async def test_project_list_is_a_tool_result_and_model_finishes(bridge, monkeypatch):
     client = Client(tool("propose_command", operation="projects"), reply("You have liver."))
     record = await real_loop(bridge, monkeypatch, client, payload(text="Which projects?"))
@@ -89,13 +98,13 @@ async def test_help_without_a_project_uses_guide_and_no_source_access(bridge, mo
     assert "guide" in result and "command syntax" not in result["guide"]
 
 
-async def test_approval_stays_terminal(bridge, monkeypatch):
+async def test_approval_card_comes_from_a_child_and_the_turn_continues(bridge, monkeypatch):
     monkeypatch.setattr(command_approval, "AsyncWebClient", lambda **kw: bridge.test_slack)
-    client = Client(
-        tool("propose_command", operation="share", selector="liver", target="bob@example.com")
+    share = tool("propose_command", operation="share", selector="liver", target="bob@example.com")
+    client, parent, record = await card_loop(
+        bridge, monkeypatch, share, payload(text="Give Bob access")
     )
-    record = await real_loop(bridge, monkeypatch, client, payload(text="Give Bob access"))
-    assert len(client.calls) == 1
+    assert len(client.calls) == 2 and parent["direct_decision"]["route"] == "reply"
     assert record["direct_decision"]["route"] == "command"
     assert "Give bob@example.com collaborator access" in record["notice_text"]
     assert not Registry(bridge.store).load().can_use(bridge.pid, "bob@example.com")
@@ -337,11 +346,10 @@ async def test_channel_binding_card_checks_stale_binding(bridge, monkeypatch):
 
     Registry(bridge.store).update("setup", "alice@example.com", "prepare", prepare)
     monkeypatch.setattr(command_approval, "AsyncWebClient", lambda **kw: bridge.test_slack)
-    client = Client(
-        tool("propose_command", operation="bind channel", selector="brain", target="C1")
-    )
-    record = await real_loop(
-        bridge, monkeypatch, client, payload(text="Make brain the default project for <#C1>")
+    _, _, record = await card_loop(
+        bridge, monkeypatch,
+        tool("propose_command", operation="bind channel", selector="brain", target="C1"),
+        payload(text="Make brain the default project for <#C1>"),
     )
     assert (
         "uses liver" in record["notice_text"]
@@ -470,11 +478,10 @@ async def test_channel_binding_confirmation_applies_once(bridge, monkeypatch):
         lambda doc: doc.publish(target, "alice@example.com", "T1", "C1"),
     )
     monkeypatch.setattr(command_approval, "AsyncWebClient", lambda **kw: bridge.test_slack)
-    client = Client(
-        tool("propose_command", operation="bind channel", selector="brain", target="C1")
-    )
-    record = await real_loop(
-        bridge, monkeypatch, client, payload(text="Make brain the default for <#C1>")
+    _, _, record = await card_loop(
+        bridge, monkeypatch,
+        tool("propose_command", operation="bind channel", selector="brain", target="C1"),
+        payload(text="Make brain the default for <#C1>"),
     )
     await command_approval.handle(bridge, bridge.store, action(record["event_id"]))
     doc = Registry(bridge.store).load()

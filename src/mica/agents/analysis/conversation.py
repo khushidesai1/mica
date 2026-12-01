@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import time
@@ -268,8 +269,8 @@ DESCRIPTIONS = {
         " connection management; never request credentials in chat. Code "
         "enforces DM, email, membership and approval policy. Resolve ordinals "
         "only against the supplied unexpired pending choices; ask one concise "
-        "question if required arguments are missing. Reads and preferences return results; "
-        "handoffs end the turn. "
+        "question if required arguments are missing. Reads, preferences and confirmation "
+        "cards return results; other handoffs end the turn. "
         "Approval always requires the button."
     ),
 }
@@ -328,6 +329,52 @@ def strict_schema(model: type[BaseModel]) -> dict[str, Any]:
         return result
 
     return dict(clean(schema))
+
+
+IN_TURN_LIMIT = 10  # Confirmation cards one message can request.
+
+
+def in_turn_allowed(record: dict[str, Any]) -> bool:
+    """Confirmation proposals post their own card and keep the turn going, except where
+    the existing queue, surface and unattended-turn rules need the terminal path."""
+    return not (
+        surface.is_email(record) or record.get("active_work") or record.get("ambient")
+        or record.get("workflow_parent") or record.get("private_contribution")
+    )
+
+
+async def propose_in_turn(
+    bridge: BatchBridge, event_id: str, record: dict[str, Any], grant: access.Grant,
+    name: str, args: dict[str, Any], decision: Decision, supplied: str = "",
+) -> dict[str, Any]:
+    """Spawn one deterministic child event whose saved decision posts the card."""
+    canonical = json.dumps([name, args], sort_keys=True, separators=(",", ":"),
+                           ensure_ascii=False)
+    eid = hashlib.sha256(f"in-turn:{event_id}:{canonical}".encode()).hexdigest()[:32]
+    if eid not in record.get("in_turn_children", []) and len(
+            record.get("in_turn_children", [])) >= IN_TURN_LIMIT:
+        raise ValueError(f"At most {IN_TURN_LIMIT} confirmations per message. Say which are "
+                         "pending and offer to continue once they are handled.")
+    fields: dict[str, Any] = {}
+    if decision.route == "command":
+        # The replay rechecks user-supplied values against these same messages.
+        fields = {"command_protocol": 2, "intent_prior_request": "\n".join(
+            filter(None, [record.get("intent_prior_request", ""), supplied]))}
+        if record.get("intent_referents"):
+            fields["intent_referents"] = record["intent_referents"]
+    await task_graph.spawn_child(
+        bridge, record, grant, eid, text=record["payload"]["event"].get("text", ""),
+        origin="proposal_parent", fields=fields, decision=decision,
+    )
+    record["in_turn_children"] = list(
+        dict.fromkeys([*record.get("in_turn_children", []), eid]))
+    return {
+        "status": "confirmation_requested",
+        "proposal_id": eid,
+        "note": "Its confirmation card follows separately in this thread (a transfer's "
+        "after the file check). Nothing changes until the requester confirms there. "
+        "Continue with the rest of the request; do not say this is done.",
+    }
 
 
 def tools_for(
@@ -730,7 +777,7 @@ async def run(
                 request["tool_choice"] = (
                     {"type": "none"}
                     if final
-                    else {"type": "auto", "disable_parallel_tool_use": True}
+                    else {"type": "auto"}
                 )
             if not has_note:
                 await bridge.notify(event_id, record, "replying", "Mica is thinking")
@@ -786,9 +833,8 @@ async def run(
                     decision = Decision(route="reply", reply=reply)
                 return await persist(bridge, event_id, record, grant, decision)
             calls = [b for b in blocks if b["type"] == "tool_use"]
-            if init or final or response.stop_reason != "tool_use" or len(calls) != 1:
+            if init or final or response.stop_reason != "tool_use" or not calls:
                 raise RoutingUnavailable("Conversation returned an invalid tool turn.")
-            block = calls[0]
             current = await asyncio.to_thread(
                 access.resolve, bridge.app, bridge.settings, storage, record
             )
@@ -804,284 +850,319 @@ async def run(
                     grant,
                     Decision(route="reply", reply="Project access changed. Send a new request."),
                 )
-            name, args = block["name"], block["input"]
-            step = {
-                "tool": name[:80],
-                "argument_bytes": len(json.dumps(args).encode()),
-                "status": "error",
-            }
-            record["conversation_steps"].append(step)
-            if flexible:
-                record["conversation_steps"] = record["conversation_steps"][-30:]
-                read_remaining = 384 * 1024
-            try:
-                if name not in {tool["name"] for tool in tool_specs}:
-                    raise ValueError("This tool is unavailable in this conversation.")
-                value = MODELS[name].model_validate(args)
-                if record.get("private_contribution") and isinstance(
-                    value, (gcs_operations.Request, backchannel.Call, TransferRequest,
-                            task_graph.Call)
-                ):
-                    raise ValueError("Use a separate thread for shared project operations.")
-                note = progress_note(blocks, thinking_updates=updates_enabled)
-                has_note = has_note or bool(note)
-                title = {
-                    "no_reply": "",
-                    "request_access": "Requesting owner approval…",
-                    "request_cloud_access": "Preparing the access request…",
-                    "list_folders": "Checking the requested folders…",
-                    "view_files": "Looking at the attached files…",
-                    "read_sources": "Reading the requested sources…",
-                    backchannel.TOOL: "Checking project coordination…",
-                    "start_worker": "Preparing the requested computation…",
-                    "propose_transfer": "Preparing the transfer request…",
-                    **transfer_browse.TITLES,
-                    "task_queue": "Updating the task queue…",
-                    "propose_gcs_operations": "Preparing file changes for approval…",
-                    "propose_command": "Checking the requested operation…",
-                }[name]
-                await bridge.notify(
-                    event_id,
-                    record,
-                    "replying",
-                    note or title,
-                    activity_title=title,
-                )
-                result: Any = None
-                terminal: Decision | None = None
-                async with asyncio.timeout_at(deadline):
-                    from . import ambient
-
-                    if ambient.is_arrival(record) and isinstance(value, Worker):
-                        # Do not validate a model-selected resource or admit a PR: the
-                        # trusted preset replaces resources, and PRs require an owner turn.
-                        terminal = Decision(
-                            route="compute", reply=value.task,
-                            pull_request_repo=value.pull_request_repo,
-                        )
-                    elif ambient.is_arrival(record) and not isinstance(
-                        value, (Folders, Views, Sources)
+            results: list[dict[str, Any]] = []
+            for block in calls:
+                name, args = block["name"], block["input"]
+                step = {
+                    "tool": name[:80],
+                    "argument_bytes": len(json.dumps(args).encode()),
+                    "status": "error",
+                }
+                record["conversation_steps"].append(step)
+                if flexible:
+                    record["conversation_steps"] = record["conversation_steps"][-30:]
+                    read_remaining = 384 * 1024
+                try:
+                    if name not in {tool["name"] for tool in tool_specs}:
+                        raise ValueError("This tool is unavailable in this conversation.")
+                    value = MODELS[name].model_validate(args)
+                    if record.get("private_contribution") and isinstance(
+                        value, (gcs_operations.Request, backchannel.Call, TransferRequest,
+                                task_graph.Call)
                     ):
-                        # Queue control, command preferences and coordination can write
-                        # inside the loop; stop before any such operation is dispatched.
-                        terminal = Decision(
-                            route="reply",
-                            reply=f"The proposed operation is {name.replace('_', ' ')}. "
-                            "Please request it in this thread; the ambient task only "
-                            "authorizes its configured run.",
-                        )
-                    elif isinstance(value, NoReply):
-                        terminal = Decision(route="no_reply", reply="No response needed")
-                    elif isinstance(value, RequestAccess):
-                        terminal = Decision(route="access", reply="Owner review requested")
-                    elif isinstance(value, backchannel.Call):
-                        if (record.get("active_work") and not record.get("side_replies_allowed")
-                                and value.action != "read"):
-                            raise ValueError("Wait for active work before changing coordination.")
-                        result = await asyncio.to_thread(
-                            backchannel.operate, storage,
-                            {**record, "project_id": current.project_id, "event_id": event_id},
-                            value,
-                        )
-                    elif isinstance(value, CloudAccessProposal):
-                        terminal = Decision(
-                            route="cloud_access", reply="Access request prepared",
-                            cloud_access_request=value,
-                        )
-                    elif isinstance(value, Folders):
-                        from .survey import inventory_uri
+                        raise ValueError("Use a separate thread for shared project operations.")
+                    note = progress_note(blocks, thinking_updates=updates_enabled)
+                    has_note = has_note or bool(note)
+                    title = {
+                        "no_reply": "",
+                        "request_access": "Requesting owner approval…",
+                        "request_cloud_access": "Preparing the access request…",
+                        "list_folders": "Checking the requested folders…",
+                        "view_files": "Looking at the attached files…",
+                        "read_sources": "Reading the requested sources…",
+                        backchannel.TOOL: "Checking project coordination…",
+                        "start_worker": "Preparing the requested computation…",
+                        "propose_transfer": "Preparing the transfer request…",
+                        **transfer_browse.TITLES,
+                        "task_queue": "Updating the task queue…",
+                        "propose_gcs_operations": "Preparing file changes for approval…",
+                        "propose_command": "Checking the requested operation…",
+                    }[name]
+                    await bridge.notify(
+                        event_id,
+                        record,
+                        "replying",
+                        note or title,
+                        activity_title=title,
+                    )
+                    result: Any = None
+                    terminal: Decision | None = None
+                    supplied, confirmation = "", False
+                    async with asyncio.timeout_at(deadline):
+                        from . import ambient
 
-                        uris = list(
-                            dict.fromkeys(
-                                inventory_uri(current.project.data_uri, p, bridge.settings)
-                                for p in (value.paths or [""])
+                        if ambient.is_arrival(record) and isinstance(value, Worker):
+                            # Do not validate a model-selected resource or admit a PR: the
+                            # trusted preset replaces resources, and PRs require an owner turn.
+                            terminal = Decision(
+                                route="compute", reply=value.task,
+                                pull_request_repo=value.pull_request_repo,
                             )
-                        )
-                        settings, _ = await asyncio.to_thread(
-                            bridge.resolve_data, record, uri=current.project.data_uri
-                        )
-                        result = await asyncio.to_thread(
-                            inventory, uris, settings, event_id=event_id
-                        )
-                    elif isinstance(value, (transfer_browse.Browse, transfer_browse.Status)):
-                        result = await transfer_browse.run(
-                            bridge, storage, current, record, value
-                        )
-                    elif isinstance(value, Views):
-                        selected = [
-                            f for f in files if f.id in value.ids and f.kind in {"image", "pdf"}
-                        ]
-                        if len(selected) != len(set(value.ids)):
-                            raise ValueError(
-                                "Choose image/PDF IDs from this thread's attachment list."
+                        elif ambient.is_arrival(record) and not isinstance(
+                            value, (Folders, Views, Sources)
+                        ):
+                            # Queue control, command preferences and coordination can write
+                            # inside the loop; stop before any such operation is dispatched.
+                            terminal = Decision(
+                                route="reply",
+                                reply=f"The proposed operation is {name.replace('_', ' ')}. "
+                                "Please request it in this thread; the ambient task only "
+                                "authorizes its configured run.",
                             )
-                        result = await asyncio.to_thread(
-                            attachments.router_media, storage, selected
-                        )
-                    elif isinstance(value, Sources):
-                        if read_remaining <= 0:
-                            raise ValueError(
-                                "Source-read budget reached. Answer from gathered evidence "
-                                "or ask for a"
-                                " narrower follow-up."
+                        elif isinstance(value, NoReply):
+                            terminal = Decision(route="no_reply", reply="No response needed")
+                        elif isinstance(value, RequestAccess):
+                            terminal = Decision(route="access", reply="Owner review requested")
+                        elif isinstance(value, backchannel.Call):
+                            if (record.get("active_work") and not record.get("side_replies_allowed")
+                                    and value.action != "read"):
+                                raise ValueError(
+                                    "Wait for active work before changing coordination."
+                                )
+                            result = await asyncio.to_thread(
+                                backchannel.operate, storage,
+                                {**record, "project_id": current.project_id, "event_id": event_id},
+                                value,
                             )
-                        request_read = ReadDecision(
-                            route="read",
-                            reply="Reading sources",
-                            reference_repos=value.repos,
-                            reference_paths={p.repo: p.paths for p in value.paths},
-                            read_file_ids=value.file_ids,
-                            memory_paths=value.memory_paths,
-                            history_query=value.history_query,
-                            history_event_id=value.history_event_id,
-                            history_offset=value.history_offset,
-                        )
-                        result = await read_information(
-                            bridge,
-                            storage,
-                            current,
-                            record,
-                            request_read,
-                            files,
-                            snapshots,
-                            max_bytes=read_remaining,
-                            memory=memory,
-                        )
-                        read_remaining = max(
-                            0, read_remaining - len(json.dumps(result, ensure_ascii=False).encode())
-                        )
-                        record["information_repos"] = sorted(
-                            set(record.get("information_repos", []))
-                            | {ref["repo"] for ref in result["references"] if "commit" in ref}
-                        )
-                    elif isinstance(value, gcs_operations.Request):
-                        if surface.is_email(record) or record.get("ambient"):
-                            raise ValueError("GCS moves and deletes require confirmation in Slack.")
-                        terminal = Decision(
-                            route="storage", reply="GCS operations requested",
-                            write_operations=value.operations,
-                        )
-                    elif isinstance(value, Worker):
-                        from . import pull_requests
-                        from .tiers import launch_choice
+                        elif isinstance(value, CloudAccessProposal):
+                            terminal = Decision(
+                                route="cloud_access", reply="Access request prepared",
+                                cloud_access_request=value,
+                            )
+                        elif isinstance(value, Folders):
+                            from .survey import inventory_uri
 
-                        if value.pull_request_repo:
-                            await pull_requests.admission(
-                                bridge, storage, event_id, record, value.pull_request_repo
+                            uris = list(
+                                dict.fromkeys(
+                                    inventory_uri(current.project.data_uri, p, bridge.settings)
+                                    for p in (value.paths or [""])
+                                )
                             )
-                        record["backchannel_enabled"] = (
-                            bridge.settings.backchannel and not record.get("private_contribution")
-                        )
-                        if record.get("private_contribution") and value.write_paths:
-                            raise ValueError("Use a separate thread for project publishing.")
-
-                        selected_repos = {
-                            reference_repos.valid_repo(repo, bridge.settings.reference_github_org)
-                            for repo in value.reference_repos
-                        } or current.project.reference_repos
-                        available = (
-                            current.project.reference_repos
-                            | await reference_repos.shared_repos(bridge.repository, bridge.settings)
-                        )
-                        if not selected_repos <= available:
-                            raise ValueError(
-                                "Choose repositories from Mica's available reference catalog."
+                            settings, _ = await asyncio.to_thread(
+                                bridge.resolve_data, record, uri=current.project.data_uri
                             )
-                        if surface.is_email(record) and value.write_paths:
-                            raise ValueError(surface.EMAIL_READ_ONLY)
-                        worker = WorkerChoice(
-                            expected_hours=value.expected_hours,
-                            tier=value.tier,
-                            gpu_type=value.gpu_type,
-                            workload=value.task[:200],
-                            reason=value.task[:200],
-                            **(value.constraints.model_dump() if value.constraints else {}),
-                        )
-                        launch_choice(worker, bridge.settings)
-                        terminal = Decision(
-                            route="compute",
-                            reply=value.task,
-                            worker=worker,
-                            reference_repos=sorted(selected_repos),
-                            write_paths=value.write_paths,
-                            pull_request_repo=value.pull_request_repo,
-                        )
-                    elif isinstance(value, TransferRequest):
-                        from .transfers import Transfers
+                            result = await asyncio.to_thread(
+                                inventory, uris, settings, event_id=event_id
+                            )
+                        elif isinstance(value, (transfer_browse.Browse, transfer_browse.Status)):
+                            result = await transfer_browse.run(
+                                bridge, storage, current, record, value
+                            )
+                        elif isinstance(value, Views):
+                            selected = [
+                                f for f in files if f.id in value.ids and f.kind in {"image", "pdf"}
+                            ]
+                            if len(selected) != len(set(value.ids)):
+                                raise ValueError(
+                                    "Choose image/PDF IDs from this thread's attachment list."
+                                )
+                            result = await asyncio.to_thread(
+                                attachments.router_media, storage, selected
+                            )
+                        elif isinstance(value, Sources):
+                            if read_remaining <= 0:
+                                raise ValueError(
+                                    "Source-read budget reached. Answer from gathered evidence "
+                                    "or ask for a"
+                                    " narrower follow-up."
+                                )
+                            request_read = ReadDecision(
+                                route="read",
+                                reply="Reading sources",
+                                reference_repos=value.repos,
+                                reference_paths={p.repo: p.paths for p in value.paths},
+                                read_file_ids=value.file_ids,
+                                memory_paths=value.memory_paths,
+                                history_query=value.history_query,
+                                history_event_id=value.history_event_id,
+                                history_offset=value.history_offset,
+                            )
+                            result = await read_information(
+                                bridge,
+                                storage,
+                                current,
+                                record,
+                                request_read,
+                                files,
+                                snapshots,
+                                max_bytes=read_remaining,
+                                memory=memory,
+                            )
+                            read_remaining = max(
+                                0,
+                                read_remaining
+                                - len(json.dumps(result, ensure_ascii=False).encode()),
+                            )
+                            record["information_repos"] = sorted(
+                                set(record.get("information_repos", []))
+                                | {ref["repo"] for ref in result["references"] if "commit" in ref}
+                            )
+                        elif isinstance(value, gcs_operations.Request):
+                            if surface.is_email(record) or record.get("ambient"):
+                                raise ValueError(
+                                    "GCS moves and deletes require confirmation in Slack."
+                                )
+                            terminal = Decision(
+                                route="storage", reply="GCS operations requested",
+                                write_operations=value.operations,
+                            )
+                        elif isinstance(value, Worker):
+                            from . import pull_requests
+                            from .tiers import launch_choice
 
-                        await Transfers(bridge, storage).configuration(
-                            current, record, value, guide=str(data.get("project_md", ""))
-                        )
-                        terminal = Decision(
-                            route="transfer", reply="Transfer requested", transfer_request=value
-                        )
-                    elif isinstance(value, task_graph.Call):
-                        if record.get("workflow_parent") or surface.is_email(record):
-                            raise ValueError("Create task queues from the original Slack request.")
-                        if value.action == "create":
+                            if value.pull_request_repo:
+                                await pull_requests.admission(
+                                    bridge, storage, event_id, record, value.pull_request_repo
+                                )
+                            record["backchannel_enabled"] = (
+                                bridge.settings.backchannel
+                                and not record.get("private_contribution")
+                            )
+                            if record.get("private_contribution") and value.write_paths:
+                                raise ValueError("Use a separate thread for project publishing.")
+
+                            selected_repos = {
+                                reference_repos.valid_repo(
+                                    repo, bridge.settings.reference_github_org
+                                )
+                                for repo in value.reference_repos
+                            } or current.project.reference_repos
+                            available = (
+                                current.project.reference_repos
+                                | await reference_repos.shared_repos(
+                                    bridge.repository, bridge.settings
+                                )
+                            )
+                            if not selected_repos <= available:
+                                raise ValueError(
+                                    "Choose repositories from Mica's available reference catalog."
+                                )
+                            if surface.is_email(record) and value.write_paths:
+                                raise ValueError(surface.EMAIL_READ_ONLY)
+                            worker = WorkerChoice(
+                                expected_hours=value.expected_hours,
+                                tier=value.tier,
+                                gpu_type=value.gpu_type,
+                                workload=value.task[:200],
+                                reason=value.task[:200],
+                                **(value.constraints.model_dump() if value.constraints else {}),
+                            )
+                            launch_choice(worker, bridge.settings)
+                            terminal = Decision(
+                                route="compute",
+                                reply=value.task,
+                                worker=worker,
+                                reference_repos=sorted(selected_repos),
+                                write_paths=value.write_paths,
+                                pull_request_repo=value.pull_request_repo,
+                            )
+                        elif isinstance(value, TransferRequest):
                             from .transfers import Transfers
 
-                            for node in value.tasks:
-                                if node.transfer:
-                                    await Transfers(bridge, storage).configuration(
-                                        current, record, node.transfer,
-                                        guide=str(data.get("project_md", "")),
-                                    )
-                            terminal = Decision(
-                                route="workflow", reply="Task queue requested", task_queue=value
+                            await Transfers(bridge, storage).configuration(
+                                current, record, value, guide=str(data.get("project_md", ""))
                             )
-                        else:
-                            if (record.get("active_work")
-                                    and not record.get("side_replies_allowed")
-                                    and value.action != "status"):
-                                raise ValueError("Wait for active work before changing queues.")
-                            result = await task_graph.control(bridge, record, current, value)
-                    elif isinstance(value, command_intent.Proposal):
-                        cmd = validate_command(
-                            value, current, record, settings=bridge.settings,
-                            input_text=await thread_history.supplied_inputs(
+                            terminal = Decision(
+                                route="transfer", reply="Transfer requested", transfer_request=value
+                            )
+                        elif isinstance(value, task_graph.Call):
+                            if record.get("workflow_parent") or surface.is_email(record):
+                                raise ValueError(
+                                    "Create task queues from the original Slack request."
+                                )
+                            if value.action == "create":
+                                from .transfers import Transfers
+
+                                for node in value.tasks:
+                                    if node.transfer:
+                                        await Transfers(bridge, storage).configuration(
+                                            current, record, node.transfer,
+                                            guide=str(data.get("project_md", "")),
+                                        )
+                                terminal = Decision(
+                                    route="workflow", reply="Task queue requested", task_queue=value
+                                )
+                            else:
+                                if (record.get("active_work")
+                                        and not record.get("side_replies_allowed")
+                                        and value.action != "status"):
+                                    raise ValueError("Wait for active work before changing queues.")
+                                result = await task_graph.control(bridge, record, current, value)
+                        elif isinstance(value, command_intent.Proposal):
+                            supplied = await thread_history.supplied_inputs(
                                 bridge.repository, current, record
-                            ),
+                            )
+                            cmd = validate_command(
+                                value, current, record, settings=bridge.settings,
+                                input_text=supplied,
+                            )
+                            policy = commands.spec(cmd.name)
+                            confirmation = (policy.approval or policy.exact_approval) and not (
+                                policy.handoff
+                            )
+                            if (command_intent.terminal(cmd, current, record)
+                                    or (record.get("active_work")
+                                        and not record.get("side_replies_allowed"))):
+                                record["command_protocol"] = 2
+                                terminal = Decision(
+                                    route="command", reply="Operation requested",
+                                    command_proposal=value.model_dump(),
+                                )
+                            else:
+                                result = await command_intent.execute(
+                                    bridge, event_id, record, storage, cmd, current
+                                )
+                    if (terminal is not None and in_turn_allowed(record)
+                            and (terminal.route in {"storage", "transfer"}
+                                 or (terminal.route == "command" and confirmation))):
+                        # The card is posted by a child event; the turn continues.
+                        result = await propose_in_turn(
+                            bridge, event_id, record, current, name, args, terminal, supplied
                         )
-                        if (command_intent.terminal(cmd, current, record)
-                                or (record.get("active_work")
-                                    and not record.get("side_replies_allowed"))):
-                            record["command_protocol"] = 2
-                            terminal = Decision(
-                                route="command", reply="Operation requested",
-                                command_proposal=value.model_dump(),
-                            )
-                        else:
-                            result = await command_intent.execute(
-                                bridge, event_id, record, storage, cmd, current
-                            )
-                step["status"] = "terminal" if terminal else "ok"
-                if terminal:
-                    return await persist(bridge, event_id, record, grant, terminal)
-                content = (
-                    result
-                    if isinstance(value, Views)
-                    else [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}]
-                )
-                tool_result = {
-                    "type": "tool_result",
-                    "tool_use_id": block["id"],
-                    "content": content,
-                }
-            except tiers.WorkerUnavailable as exc:
-                # A repair call must not discard the requirement and start a smaller worker.
-                return await persist(
-                    bridge, event_id, record, grant, Decision(route="reply", reply=str(exc))
-                )
-            except ValueError as exc:
-                # Input failures are repairable. Never persist source, model text or arguments.
-                tool_result = {
-                    "type": "tool_result",
-                    "tool_use_id": block["id"],
-                    "is_error": True,
-                    "content": str(exc)[:2000],
-                }
-            messages.append({"role": "user", "content": [tool_result]})
+                        terminal = None
+                    if terminal and len(calls) > 1:
+                        raise ValueError(
+                            f"Call {name} alone, after the other actions in this response "
+                            "finish; it ends the turn."
+                        )
+                    step["status"] = "terminal" if terminal else "ok"
+                    if terminal:
+                        return await persist(bridge, event_id, record, grant, terminal)
+                    content = (
+                        result
+                        if isinstance(value, Views)
+                        else [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}]
+                    )
+                    tool_result = {
+                        "type": "tool_result",
+                        "tool_use_id": block["id"],
+                        "content": content,
+                    }
+                except tiers.WorkerUnavailable as exc:
+                    # A repair call must not discard the requirement and start a smaller worker.
+                    return await persist(
+                        bridge, event_id, record, grant, Decision(route="reply", reply=str(exc))
+                    )
+                except ValueError as exc:
+                    # Input failures are repairable. Never persist source, model text or arguments.
+                    tool_result = {
+                        "type": "tool_result",
+                        "tool_use_id": block["id"],
+                        "is_error": True,
+                        "content": str(exc)[:2000],
+                    }
+                results.append(tool_result)
+            messages.append({"role": "user", "content": results})
             await save_checkpoint()
             await bridge.repository.set_connector_state(f"claude-event:{event_id}", record)
         raise RoutingUnavailable("Conversation call budget exhausted.")

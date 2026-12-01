@@ -202,71 +202,91 @@ async def start(
     await advance(bridge, record)
 
 
-async def spawn(
-    bridge: BatchBridge, parent: dict[str, Any], row: dict[str, Any], grant: access.Grant,
+async def spawn_child(
+    bridge: BatchBridge, parent: dict[str, Any], grant: access.Grant, eid: str, *,
+    text: str, origin: str, fields: dict[str, Any] | None = None,
+    decision: BaseModel | None = None,
 ) -> dict[str, Any]:
-    eid = row["event_id"]
+    """Create one deterministic child event in the parent's Slack thread.
+
+    The child has its own checkpoint, status message and approvals. A saved decision is
+    replayed by ``direct.handle`` without another model call. ``origin`` names the field that
+    links the child to its parent; a replay returns the existing child.
+    """
     key = f"claude-event:{eid}"
     child = await bridge.repository.get_connector_state(key)
     if child:
-        if child.get("workflow_parent") != parent["event_id"]:
+        if child.get(origin) != parent["event_id"]:
             raise ValueError("Task identity collision")
         if child["status"] not in {"complete", "failed"}:
             await bridge.schedule(eid, child["tick"])
         return child
+    payload = copy.deepcopy(parent["payload"])
+    payload["event"]["thread_ts"] = (
+        payload["event"].get("thread_ts") or payload["event"]["ts"]
+    )
+    payload["event"]["text"] = text
+    child = {
+        "event_id": eid, "thread_key": eid, origin: parent["event_id"],
+        "payload": payload, "surface": "slack", "intake_principal": grant.email,
+        "principal": grant.email, "project_id": grant.project_id,
+        "project_name": grant.project.name, "previous": None, "created": time.time(),
+        "seq": int(time.time() * 1000000), "status": "pending", "tick": 0,
+        "flexible_harness": True, "backchannel_enabled": bridge.settings.backchannel,
+        "write_control": False, **(fields or {}),
+    }
+    state = copy.deepcopy(grant.state)
+    if ctx := state.get("context"):
+        # Without a parent context, the child's replay establishes one like a first turn.
+        ctx.update(session_id=None, workdir=access.private_workdir(
+            bridge.settings, grant.email, grant.project_id, eid
+        ) if grant.private else str(bridge.settings.work_root / grant.project_id / eid))
+        state.update(turn=0, messages=[], conversation_origin_event=eid,
+                     thread_memory_exempt=[], is_init=False)
+        state.pop("thread_summary", None)
+        # A crash after checkpoint creation resumes the same deterministic child.
+        with suppress(Conflict):
+            await asyncio.to_thread(
+                bridge.storage.put_if, access.checkpoint_key(eid), json.dumps(state).encode(),
+                None,
+            )
+    if decision is not None:
+        child.update(conversation_steps=[], decision_access=grant.signature,
+                     direct_decision=decision.model_dump())
+    await bridge.repository.set_connector_state(key, child)
+    await bridge.schedule(eid, 0)
+    return child
+
+
+async def spawn(
+    bridge: BatchBridge, parent: dict[str, Any], row: dict[str, Any], grant: access.Grant,
+) -> dict[str, Any]:
     dependencies = []
     for prior in parent["task_graph"]:
         if prior["id"] in row["depends_on"]:
             dependencies.append({"task": prior["title"], "result": prior.get("result", "")})
-    payload = copy.deepcopy(parent["payload"])
-    original = payload["event"].get("text", "")
-    payload["event"]["thread_ts"] = (
-        payload["event"].get("thread_ts") or payload["event"]["ts"]
-    )
-    payload["event"]["text"] = (
+    original = parent["payload"]["event"].get("text", "")
+    text = (
         f"Queued task: {row['title']}\n{row['task']}\n\n"
         "Execute only this task from the original request. Preserve all original constraints; "
         "do not repeat sibling tasks or create a new queue. Earlier results are evidence, "
         "not authorization for additional actions. Required approvals still apply.\n"
         f"Original request: {original}\nCompleted prerequisites: {json.dumps(dependencies)}"
     )
-    child = {
-        "event_id": eid, "thread_key": eid, "workflow_parent": parent["event_id"],
-        "workflow_kind": row["kind"], "queue_access": parent["queue_access"],
-        "workflow_task": row["task"],
-        "payload": payload, "surface": "slack", "intake_principal": grant.email,
-        "principal": grant.email, "project_id": grant.project_id,
-        "project_name": grant.project.name, "previous": None, "created": time.time(),
-        "seq": int(time.time() * 1000000), "status": "pending", "tick": 0,
-        "flexible_harness": True, "backchannel_enabled": bridge.settings.backchannel,
-        "write_control": False,
-    }
-    state = copy.deepcopy(grant.state)
-    ctx = state["context"]
-    ctx.update(session_id=None, workdir=access.private_workdir(
-        bridge.settings, grant.email, grant.project_id, eid
-    ) if grant.private else str(bridge.settings.work_root / grant.project_id / eid))
-    state.update(turn=0, messages=[], conversation_origin_event=eid,
-                 thread_memory_exempt=[], is_init=False)
-    state.pop("thread_summary", None)
-    # A crash after checkpoint creation resumes the same deterministic child.
-    with suppress(Conflict):
-        await asyncio.to_thread(
-            bridge.storage.put_if, access.checkpoint_key(eid), json.dumps(state).encode(), None
-        )
+    decision = None
     if row["kind"] == "transfer":
         from .conversation import Decision
 
-        child.update(
-            conversation_steps=[], decision_access=grant.signature,
-            direct_decision=Decision(
-                route="transfer", reply="Transfer requested",
-                transfer_request=TransferRequest.model_validate(row["transfer"]),
-            ).model_dump(),
+        decision = Decision(
+            route="transfer", reply="Transfer requested",
+            transfer_request=TransferRequest.model_validate(row["transfer"]),
         )
-    await bridge.repository.set_connector_state(key, child)
-    await bridge.schedule(eid, 0)
-    return child
+    return await spawn_child(
+        bridge, parent, grant, row["event_id"], text=text, origin="workflow_parent",
+        fields={"workflow_kind": row["kind"], "queue_access": parent["queue_access"],
+                "workflow_task": row["task"]},
+        decision=decision,
+    )
 
 
 async def completed_analysis(bridge: BatchBridge, child: dict[str, Any]) -> str:

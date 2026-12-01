@@ -7,7 +7,7 @@ from unittest.mock import Mock
 
 import pytest
 from test_analysis_batch import bridge  # noqa: F401
-from test_conversation_tools import Client, run, tool, turn  # noqa: F401
+from test_conversation_tools import Client, proposed, reply, run, tool, turn  # noqa: F401
 
 from mica.agents.analysis import access, command_intent, thread_history, thread_memory, transfers
 
@@ -34,9 +34,9 @@ async def test_retry_reuses_both_prior_destinations_without_another_question(tur
     client = Client(tool(
         "propose_transfer", sample="TMA7", destination="gs://lab-data/raw",
         additional_destination="gs://lab-data/additional_files",
-    ))
-    result = await run(turn, client)
-    assert result.route == "transfer" and len(client.calls) == 1
+    ), reply("The transfer preview is on its way."))
+    result = await proposed(turn, client)
+    assert result.route == "transfer" and len(client.calls) == 2
     config = await transfers.Transfers(bridge, bridge.store).configuration(
         grant, record, result.transfer_request, guide=""
     )
@@ -99,10 +99,11 @@ async def test_invalid_transfer_can_repair_inside_the_same_conversation(turn):  
     client = Client(
         tool("propose_transfer", sample="TMA7", destination="gs://other-data/raw"),
         tool("propose_transfer", sample="TMA7", destination="gs://lab-data/raw"),
+        reply("The transfer preview is on its way."),
     )
-    result = await run(turn, client)
+    result = await proposed(turn, client)
     assert result.route == "transfer"
-    assert [step["status"] for step in turn[2]["conversation_steps"]] == ["error", "terminal"]
+    assert [step["status"] for step in turn[2]["conversation_steps"]] == ["error", "ok"]
     assert client.calls[1]["messages"][-1]["content"][0]["is_error"]
 
 
@@ -142,8 +143,9 @@ async def test_github_only_history_recovers_parameters_beyond_recent_window(
         tool("read_sources", history_query="transfer"),
         tool("propose_transfer", sample="TMA7", destination="gs://lab-data/raw",
              additional_destination="gs://lab-data/additional_files"),
+        reply("The transfer preview is on its way."),
     )
-    assert (await run(turn, client)).route == "transfer"
+    assert (await proposed(turn, client)).route == "transfer"
     schema = next(t for t in client.calls[0]["tools"] if t["name"] == "read_sources")
     assert "history_query" in schema["input_schema"]["properties"]
     assert "TMA7" in str(client.calls[1]["messages"])
@@ -156,7 +158,8 @@ async def test_context_can_propose_transfer_without_original_path_receipt(turn):
     assert await thread_history.supplied_inputs(bridge.repository, grant, record) == ""
     client = Client(
         tool("propose_transfer", sample="TMA7", destination="gs://lab-data/proposed/raw"),
+        reply("The transfer preview is on its way."),
     )
-    assert (await run(turn, client)).route == "transfer"
+    assert (await proposed(turn, client)).route == "transfer"
     assert not await bridge.repository.get_connector_state("transfer-pending:" + turn[1])
     bridge.test_client.create_job.assert_not_called()
