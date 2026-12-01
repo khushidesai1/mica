@@ -158,3 +158,26 @@ async def test_escaped_validation_error_is_generic_but_user_errors_remain_useful
     assert await chat.process(other, 0) == "failed"
     assert "Choose a destination first." in (await receipt(chat, other))["notice_text"]
     chat.test_client.create_job.assert_not_called()
+
+
+async def test_busy_controller_lease_waits_and_replays_without_failing(chat, monkeypatch):
+    from mica.agents.analysis import approvals
+
+    now = [100.0]
+    monkeypatch.setattr(batch.time, "time", lambda: now[0])
+    chat.decision.side_effect = [
+        approvals.Busy("Another transfer step in this project is finishing; retrying shortly."),
+        conversation.Decision(route="reply", reply="Preparing your AtoMx transfer request."),
+    ]
+    event = await chat.accept(payload(text="Transfer TMA40"))
+    assert await chat.process(event, 0) == "pending"
+    record = await receipt(chat, event)
+    assert record["routing_retry_at"] == 130 and "routing_failures" not in record
+    assert record["notice_phase"] == "waiting" and "retrying shortly" in record["notice_text"]
+    now[0] = 129
+    assert await chat.process(event, 1) == "pending"
+    assert chat.decision.await_count == 1
+    now[0] = 130
+    assert await chat.process(event, 2) == "complete"
+    record = await receipt(chat, event)
+    assert "Couldn" not in record["notice_text"]

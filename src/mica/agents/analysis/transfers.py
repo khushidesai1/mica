@@ -19,6 +19,7 @@ from google.cloud import batch_v1
 from mica.tool_catalog import transfer_capability
 
 from . import (
+    approvals,
     atomx_connections,
     atomx_delivery,
     job_lifecycle,
@@ -41,6 +42,7 @@ if TYPE_CHECKING:
 
 TERMINAL = {"done", "failed", "cancelled", "expired"}
 ACTIVE = {"inventory", "submitting", "running", "cancelling"}
+LOCK_WAIT_SECONDS = 30
 
 
 # Artifacts are not trusted message text. Keep these vocabularies in sync with the
@@ -236,14 +238,14 @@ class Transfers:
 
     @asynccontextmanager
     async def locked(self, project: str) -> AsyncIterator[None]:
-        key = f"transfer-lock:{project}"
-        claim = await self.repo.begin_event(key, lease_seconds=240)
-        if claim.status != "claimed":
-            raise ValueError("A transfer operation is in progress; please retry.")
-        try:
+        # Queued transfers, ticks and clicks in one project serialize here. Contention is
+        # transient: wait briefly, then raise Busy so routed requests retry instead of failing.
+        async with approvals.lease(
+            self.bridge, f"transfer-lock:{project}", seconds=240, wait=LOCK_WAIT_SECONDS,
+            busy="Another transfer step in this project is finishing; retrying shortly.",
+            busy_error=approvals.Busy,
+        ):
             yield
-        finally:
-            await self.repo.release_event(key, claim.token)
 
     async def save(self, p: dict[str, Any]) -> None:
         await self.repo.set_connector_state(f"transfer-pending:{p['id']}", p)

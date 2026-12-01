@@ -26,6 +26,7 @@ from . import (
     access,
     agent_session,
     amendments,
+    approvals,
     compute_approval,
     gpu_capacity,
     memory_tasks,
@@ -980,6 +981,12 @@ class BatchBridge:
                 return
             except conversation_state.CancelConversation:
                 await request_controls.reconcile_cancel(self, event_id, record)
+                return
+            except approvals.Busy as exc:
+                # A controller lease is briefly held by sibling work (for example queued
+                # transfers in one project). Replay the saved decision; this is not a failure.
+                record["routing_retry_at"] = time.time() + 30
+                await self.notify(event_id, record, "waiting", str(exc)[:250])
                 return
             except RoutingUnavailable:
                 attempts = int(record.get("routing_failures", 0)) + 1

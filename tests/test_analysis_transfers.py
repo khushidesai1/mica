@@ -71,3 +71,48 @@ async def test_marker_storage_error_is_not_treated_as_missing():
     store = SimpleNamespace(get=lambda _: (_ for _ in ()).throw(PermissionError()))
     with pytest.raises(PermissionError):
         markers(store, "TMA7")
+
+
+async def test_queued_transfers_wait_for_the_project_lock_instead_of_failing(monkeypatch):
+    """Three queue children start together; each takes the project lock in turn."""
+    import asyncio
+
+    from mica.agents.analysis import approvals
+    from mica.storage.memory import InMemoryRepository
+
+    monkeypatch.setattr(approvals, "LEASE_POLL_SECONDS", 0.001)
+    service = Transfers.__new__(Transfers)
+    service.bridge = SimpleNamespace(repository=InMemoryRepository())
+    order = []
+
+    async def step(name):
+        async with service.locked("lab"):
+            order.append(("in", name))
+            await asyncio.sleep(0.005)
+            order.append(("out", name))
+
+    await asyncio.gather(step("TMA39"), step("TMA40"), step("TMA42"))
+    assert len(order) == 6
+    assert all(order[i][0] == "in" and order[i + 1] == ("out", order[i][1])
+               for i in range(0, 6, 2))
+
+
+async def test_project_lock_raises_retryable_busy_after_bounded_wait(monkeypatch):
+    from mica.agents.analysis import approvals, transfers
+    from mica.storage.memory import InMemoryRepository
+
+    clock = [0.0]
+
+    async def sleep(seconds):
+        clock[0] += 10
+
+    monkeypatch.setattr(approvals.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(approvals.asyncio, "sleep", sleep)
+    repo = InMemoryRepository()
+    await repo.begin_event("transfer-lock:lab", lease_seconds=240)
+    service = Transfers.__new__(Transfers)
+    service.bridge = SimpleNamespace(repository=repo)
+    with pytest.raises(approvals.Busy, match="retrying shortly"):
+        async with service.locked("lab"):
+            pytest.fail("A held lease must not be entered")
+    assert clock[0] >= transfers.LOCK_WAIT_SECONDS
