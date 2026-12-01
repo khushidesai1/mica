@@ -296,7 +296,17 @@ async def describe(service: Transfers, p: dict[str, Any], *, detailed: bool) -> 
             "run_folder": clip(preview.get("run_folder", "")),
             "files": preview.get("n_files"),
             "bytes": preview.get("total_bytes"),
+            **({"other_runs": [clip(r) for r in preview["runs"][:10]
+                               if r != preview.get("run_folder")]}
+               if preview.get("runs") else {}),
         }
+    if request.get("run_folder"):
+        row["requested_run"] = clip(request["run_folder"])
+    if p.get("candidates"):
+        # Saved by the file check when it could not pick exactly one slide folder.
+        row["candidates"] = p["candidates"]
+    if p.get("searched_exports"):
+        row["searched_exports"] = p["searched_exports"]
     if p["state"] == "preview":
         row["approve_by"] = day(p.get("expires"))
     if p.get("confirmed_by"):

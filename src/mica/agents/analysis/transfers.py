@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import re
 import time
 from collections.abc import AsyncIterator
@@ -40,6 +41,8 @@ if TYPE_CHECKING:
     from .batch import BatchBridge
     from .commands import Command
 
+log = logging.getLogger(__name__)
+
 TERMINAL = {"done", "failed", "cancelled", "expired"}
 ACTIVE = {"inventory", "submitting", "running", "cancelling"}
 LOCK_WAIT_SECONDS = 30
@@ -61,7 +64,8 @@ BROWSE_GUIDE = (
     "failures and approval deadlines, browse_atomx for what is on the server. The first "
     "result includes the transfer playbook. Pass "
     "propose_transfer the exact export folder and slide folder you saw, with as_sample for "
-    "the bucket folder name; infer destinations from project documents, earlier requests "
+    "the bucket folder name, and run_folder only for a run other than the newest; infer "
+    "destinations from project documents, earlier requests "
     "or list_folders. Answer questions about the server from browse_atomx without "
     "starting a transfer. Only the private approval card starts a copy. In a shared "
     "channel the read tools are unavailable and propose_transfer finds the sample itself."
@@ -72,12 +76,13 @@ def failure_notice(result: dict[str, Any]) -> str:
     step, error = result.get("step"), result.get("error_class")
     if isinstance(step, str) and step in FAILURE_STEPS:
         detail = f" ({error})" if isinstance(error, str) and error in FAILURE_CLASSES else ""
-        return f"AtoMx job failed during {step}{detail}. Request a new preview before retrying."
-    return "AtoMx job failed. Request a new preview before retrying."
+        return f"AtoMx job failed during {step}{detail}. Ask me to retry when you're ready."
+    return "AtoMx job failed. Ask me to retry when you're ready."
 
 
 PLAN_PROBLEMS = {
     "No decoded run folder found",
+    "Run folder not found",
     "No flatFiles folder for this slide",
     "Empty export or destination name collision",
     "Invalid source file",
@@ -120,11 +125,36 @@ def missing_sample(name: str, inventory: dict[str, Any], matched: list[dict[str,
         )
     if searched.get("truncated"):
         lines.append("The search stopped early. Name the export folder to search it directly.")
-    lines.append(
-        "Ask again with the export and slide folder, for example: "
-        f"transfer <slide folder> from <export folder> as {name}"
-    )
+    lines.append("Tell me which export and slide folder to use.")
     return "\n".join(lines)
+
+
+def candidate(entry: dict[str, Any]) -> dict[str, Any]:
+    """Bounded inventory facts the model can choose from; names are untrusted data."""
+    keys = ("export_root", "sample", "as_sample", "run_folder", "n_files", "total_bytes",
+            "status", "problem")
+    row = {k: clip(entry[k], 300) if isinstance(entry[k], str) else entry[k]
+           for k in keys if k in entry}
+    if isinstance(entry.get("runs"), list):
+        row["runs"] = [clip(r, 120) for r in entry["runs"][:10]]
+    return row
+
+
+def matches(
+    inventory: dict[str, Any], wanted: dict[str, Any], searched_for: str
+) -> list[dict[str, Any]]:
+    """Inventory entries for this request. A spelling-insensitive worker match counts only
+    for the name that inventory searched for; a reused inventory needs the exact folder."""
+    target = wanted["as_sample"] or wanted["sample"]
+    run = wanted.get("run_folder") or ""
+    return [
+        x for x in inventory.get("samples", [])
+        if (x.get("matched", x["sample"] == wanted["sample"]) if searched_for == wanted["sample"]
+            else x.get("matched") is not False and x["sample"] == wanted["sample"])
+        and x.get("as_sample", x["sample"]) == target
+        and within(x.get("export_root", ""), wanted["export_root"])
+        and (not run or x.get("run_folder") in {run, None})
+    ]
 
 
 def stamp() -> str:
@@ -420,25 +450,73 @@ class Transfers:
                 if len(index["ids"]) > 1000:
                     raise ValueError("Your transfer history needs operator maintenance.")
                 await self.repo.set_connector_state(index_key, index)
-            await self.transition(
-                p, "prepare" if request and login.get("status") == "valid" else "login"
+            reused = request is not None and login.get("status") == "valid" and (
+                await self.reuse_inventory(p, login)
             )
-            if not surface.is_email(record):
-                await self.notify(
-                    p,
-                    "Use the secure form to connect your personal AtoMx account."
-                    if p["state"] == "login" else "Preparing your transfer details…",
-                    ("login", "cancel") if p["state"] == "login" else ("cancel",),
+            if not reused:
+                await self.transition(
+                    p, "prepare" if request and login.get("status") == "valid" else "login"
                 )
+            if not surface.is_email(record):
+                if not reused:
+                    await self.notify(
+                        p,
+                        "Use the secure form to connect your personal AtoMx account."
+                        if p["state"] == "login" else "Preparing your transfer details…",
+                        ("login", "cancel") if p["state"] == "login" else ("cancel",),
+                    )
                 message = await self.repo.get_connector_state(atomx_delivery.message_key(event_id))
                 if message and message.get("ts") == record.get("notice_ts"):
                     record["transfer_status_owned"] = True
         record["reply_handoff"] = "transfer"
+        if reused:
+            return "Your AtoMx transfer preview is ready to review."
         return (
             "Preparing your AtoMx transfer request."
             if request
             else "Opening the saved-login controls."
         )
+
+    async def reuse_inventory(self, p: dict[str, Any], login: dict[str, Any]) -> bool:
+        """Preview from this requester's recent inventory when it has exactly one match.
+
+        Only selection is skipped: the card, confirmation, login version, destination
+        markers and the pull's plan fingerprint all still apply, so stale data fails closed.
+        """
+        window = self.settings.transfer_inventory_reuse_seconds
+        if window <= 0:
+            return False
+        index = await self.repo.get_connector_state(
+            "atomx-user-runs:" + atomx_connections.digest(p["requested_by"])
+        ) or {"ids": []}
+        for pid in reversed(index["ids"][-20:]):
+            old = await self.repo.get_connector_state(f"transfer-pending:{pid}")
+            if (
+                not old or pid == p["id"] or old.get("project") != p["project"]
+                or old.get("requested_by") != p["requested_by"]
+                or not old.get("inventory_run")
+                or old.get("inventory_login_version") != login.get("version")
+                or time.time() - float(old.get("inventory_at", 0)) > window
+            ):
+                continue
+            result = await asyncio.to_thread(
+                read, self.store, f"tasks/transfers/{old['inventory_run']}/inventory-result.json"
+            )
+            if not result or not isinstance(result.get("inventory"), dict):
+                continue
+            try:
+                item = self.select(p, result["inventory"], str(old["request"]["sample"]))
+            except ValueError:
+                p.pop("candidates", None)
+                p.pop("searched_exports", None)
+                continue
+            p.update({k: old[k] for k in (
+                "inventory_run", "inventory_at", "inventory_login_version")})
+            p["reused_inventory_from"] = pid
+            await self.show(p, item)
+            log.info("transfer_inventory_reused pending=%s from=%s", p["id"], pid)
+            return True
+        return False
 
     async def configuration(
         self, grant: Grant, record: dict[str, Any], request: TransferRequest,
@@ -568,6 +646,7 @@ class Transfers:
             request["sample"] = p["preview"]["sample"]
             request["as_sample"] = p["request"]["as_sample"] or p["request"]["sample"]
             request["export_root"] = p["preview"]["export_root"]
+            request["run_folder"] = p["preview"].get("run_folder", "")
             request["plan_fingerprint"] = p["preview"]["plan_fingerprint"]
         if p.get("job_run") != run:
             p.update(
@@ -624,33 +703,50 @@ class Transfers:
             p, "Checking AtoMx…" if kind == "inventory" else "AtoMx transfer started.", ("cancel",)
         )
 
-    async def preview(self, p: dict[str, Any], inventory: dict[str, Any]) -> None:
+    def select(
+        self, p: dict[str, Any], inventory: dict[str, Any], searched_for: str
+    ) -> dict[str, Any]:
+        """Pick the one planned entry, or save the candidates for the model and explain."""
         wanted = p["request"]
-        target = wanted["as_sample"] or wanted["sample"]
-        # The worker marks spelling-insensitive and export-name matches for the request.
-        # Results from older workers carry no flag and keep the exact-name rule.
-        matched = [
-            x
-            for x in inventory.get("samples", [])
-            if x.get("matched", x["sample"] == wanted["sample"])
-            and x.get("as_sample", x["sample"]) == target
-            and within(x["export_root"], wanted["export_root"])
-        ]
+        matched = matches(inventory, wanted, searched_for)
         entries = [x for x in matched if x.get("plan_fingerprint")]
+        if len(entries) == 1:
+            return entries[0]
+        # transfer_status shows these, so the next reply can name an exact candidate.
+        p["candidates"] = [candidate(x) for x in (entries or matched)[:10]]
         if not entries:
+            searched = inventory.get("searched") or {}
+            p["searched_exports"] = [
+                {"export_root": clip(e.get("export_root", ""), 300),
+                 "samples": [clip(x, 120) for x in e.get("samples", [])[:8]]}
+                for e in (searched.get("exports") or [])[:15]
+            ]
             raise ValueError(missing_sample(wanted["sample"], inventory, matched))
-        if len(entries) != 1:
-            options = "\n".join(
-                f"• `{clip(x['export_root'])}` / `{clip(x['sample'])}`" for x in entries[:10]
-            )
-            raise ValueError(
-                f"{wanted['sample']} matches several AtoMx folders:\n{options}\n"
-                "Ask again with one of them, for example: "
-                f"transfer {clip(entries[0]['sample'])} from {clip(entries[0]['export_root'])} "
-                f"as {target}"
-            )
-        item = entries[0]
-        TransferRequest(sample=item["sample"], export_root=item["export_root"], as_sample=target)
+        options = "\n".join(
+            f"• `{clip(x['export_root'])}` / `{clip(x['sample'])}` "
+            f"(run `{clip(x.get('run_folder', ''))}`, {int(x.get('n_files', 0)):,} files)"
+            for x in entries[:10]
+        )
+        raise ValueError(
+            f"{wanted['sample']} matches several AtoMx folders:\n{options}\n"
+            "Tell me which one to use."
+        )
+
+    async def preview(self, p: dict[str, Any], inventory: dict[str, Any]) -> None:
+        # A later proposal from this requester can reuse this inventory instead of waiting
+        # for another job; confirmation and the pull's plan fingerprint still apply.
+        p.update(inventory_run=p.get("job_run"), inventory_at=time.time(),
+                 inventory_login_version=p.get("login_version"))
+        await self.show(p, self.select(p, inventory, p["request"]["sample"]))
+
+    async def show(self, p: dict[str, Any], item: dict[str, Any]) -> None:
+        target = p["request"]["as_sample"] or p["request"]["sample"]
+        TransferRequest(
+            sample=item["sample"], export_root=item["export_root"], as_sample=target,
+            run_folder=item.get("run_folder", ""),
+        )
+        p.pop("candidates", None)
+        p.pop("searched_exports", None)
         marker_values = await self.available(p)
         login = await self.login(p["requested_by"])
         p.update(
@@ -658,10 +754,13 @@ class Transfers:
             login_version=login["version"],
         )
         await self.transition(p, "preview", delay=300)
+        others = len([r for r in item.get("runs", []) if r != item["run_folder"]])
         text = (
             f"Transfer AtoMx folder *{escape(item['sample'])}* as *{escape(target)}* from "
             f"`{escape(item['export_root'])}` / `{escape(item['run_folder'])}`?\n"
-            f"{int(item['n_files']):,} files · {int(item['total_bytes']):,} bytes\n"
+            + (f"This slide has {others} other run folder{'s' * (others != 1)}; "
+               "ask me if you want a different run.\n" if others else "")
+            + f"{int(item['n_files']):,} files · {int(item['total_bytes']):,} bytes\n"
             f"Raw: gs://{p['config']['bucket']}/{p['config']['raw_prefix']}{target}/\n"
             "Additional: "
             f"gs://{p['config']['bucket']}/{p['config']['additional_prefix']}{target}/\n"

@@ -38,6 +38,12 @@ class TransferRequest(BaseModel):
     sample: str = Field(min_length=1, max_length=128)
     export_root: str = Field(default="", max_length=2048)
     as_sample: str = Field(default="", max_length=128)
+    run_folder: str = Field(
+        default="", max_length=256,
+        description="Exact timestamped run folder under the slide's DecodedFiles folder, as "
+        "seen in browse_atomx or a preview (nested runs keep their parent: parent/run). "
+        "Empty uses the newest run.",
+    )
     destination: str = Field(
         default="", max_length=2048,
         description="Proposed raw-data gs:// folder inferred from project context. Prefer the "
@@ -63,6 +69,17 @@ class TransferRequest(BaseModel):
     def safe_sample(cls, value: str) -> str:
         if value and not re.fullmatch(SAMPLE, value):
             raise ValueError("Use a sample name without slashes or spaces")
+        return value
+
+    @field_validator("run_folder")
+    @classmethod
+    def safe_run(cls, value: str) -> str:
+        value = value.strip().strip("/")
+        parts = value.split("/") if value else []
+        if len(parts) > 2 or any(
+            p in {"", ".", ".."} or any(ord(c) < 32 or ord(c) == 127 for c in p) for p in parts
+        ):
+            raise ValueError("Use a run folder name, or parent/run for a nested run")
         return value
 
     @field_validator("export_root")

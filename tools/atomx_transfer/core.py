@@ -329,12 +329,17 @@ def plan(
     sample: str,
     target: str,
     heartbeat: Callable[[], None] = lambda: None,
+    run: str = "",
 ) -> tuple[str, list[File]]:
+    """Plan one slide's copy. An explicit run must be one this listing discovers."""
     export_path(root)
     remote_name(sample)
     sample_name(target)
     base = f"{root}/DecodedFiles/{sample}"
-    latest = run_folder(remote, base)
+    runs = run_folders(remote, base)
+    if run and run not in runs:
+        raise ValueError("Run folder not found")
+    latest = run or runs[0]
     run = f"{base}/{latest}"
     files = []
     for rel, size in remote.files(run):
@@ -365,8 +370,8 @@ def plan(
     return latest, sorted(files, key=lambda f: f.name)
 
 
-def run_folder(remote: Remote, base: str) -> str:
-    """Latest timestamped run, directly under the slide folder or nested one level down."""
+def run_folders(remote: Remote, base: str) -> list[str]:
+    """Timestamped runs, newest first, directly under the slide folder or one level down."""
     runs = [x for x in remote.dirs(base) if RUN_FOLDER.fullmatch(x)]
     if not runs:
         for child in sorted(remote.dirs(base)):
@@ -376,7 +381,7 @@ def run_folder(remote: Remote, base: str) -> str:
     if not runs:
         raise ValueError("No decoded run folder found")
     # Timestamp prefixes sort chronologically, as in the original scripts.
-    return max(runs, key=lambda r: (PurePosixPath(r).name, r))
+    return sorted(runs, key=lambda r: (PurePosixPath(r).name, r), reverse=True)
 
 
 def fingerprint(run: str, files: list[File]) -> str:
@@ -461,6 +466,7 @@ class Transfer:
                 self.request["sample"],
                 self.sample,
                 self.beat,
+                self.request.get("run_folder", ""),
             )
             self.marker.update(
                 run_folder=run, n_files=len(files), total_bytes=sum(f.size for f in files)
@@ -515,6 +521,7 @@ class Transfer:
                 self.request["sample"],
                 self.sample,
                 self.beat,
+                self.request.get("run_folder", ""),
             ) != (run, files):
                 raise ValueError("Source listing changed during transfer")
             actual = destination_objects(self.bucket, self.sample)
@@ -624,7 +631,10 @@ def inventory(remote: Remote, bucket: Bucket, request: dict[str, Any]) -> dict[s
                 "matched": bool(wanted),
             }
             try:
-                run, files = plan(remote, root, sample, target)
+                runs = run_folders(remote, f"{root}/DecodedFiles/{sample}")[:10]
+                run, files = plan(
+                    remote, root, sample, target, run=request.get("run_folder") or ""
+                )
             except (ValueError, OSError) as exc:
                 # A matching folder that cannot be planned is reported instead of hidden.
                 problem = str(exc) if isinstance(exc, ValueError) else "Export files unreadable"
@@ -648,6 +658,7 @@ def inventory(remote: Remote, bucket: Bucket, request: dict[str, Any]) -> dict[s
                 {
                     **entry,
                     "run_folder": run,
+                    "runs": runs,
                     "n_files": len(files),
                     "total_bytes": sum(f.size for f in files),
                     "status": status,
