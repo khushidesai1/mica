@@ -146,13 +146,26 @@ def save(
     return storage.put_if(path, raw, generation)
 
 
+class Busy(ValueError):
+    """A short controller lease is still held; the caller should retry later, not fail."""
+
+
+LEASE_POLL_SECONDS = 1.0
+
+
 @asynccontextmanager
 async def lease(
     bridge: BatchBridge, key: str, *, seconds: int = 60,
     busy: str = "Request is being updated. Try again shortly.",
     busy_error: type[Exception] = ValueError,
+    wait: float = 0,
 ) -> AsyncIterator[None]:
+    """Hold a short controller lease. With wait, queue behind a live holder for that long."""
+    deadline = time.monotonic() + wait
     claim = await bridge.repository.begin_event(key, lease_seconds=seconds)
+    while claim.status == "processing" and time.monotonic() < deadline:
+        await asyncio.sleep(LEASE_POLL_SECONDS)
+        claim = await bridge.repository.begin_event(key, lease_seconds=seconds)
     if claim.status != "claimed":
         raise busy_error(busy)
     try:

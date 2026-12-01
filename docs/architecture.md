@@ -254,6 +254,10 @@ validation, preserving existing valid headers and superseded status.
 
 
 Transfer controllers use the generic `transfer` reply handoff and scheduled-task namespace.
+Transfer steps in one project serialize on a short controller lease (`approvals.lease` with a
+bounded `wait`). Queued transfers that start together take turns. If the lease is still held
+after the wait, `approvals.Busy` keeps a routed request pending and replays its saved decision
+instead of failing it. Other controllers can opt into the same behavior.
 Email accepts generic logical stages while retaining the legacy durable outbox identity so
 older controllers can see new send intents during rollout or rollback. The compatibility
 helper reads either saved namespace. An ambiguous receipt or conflicting old/new pair is held
