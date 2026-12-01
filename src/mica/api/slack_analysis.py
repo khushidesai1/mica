@@ -201,10 +201,14 @@ async def expire_approval(kind_name: str, identifier: str, request: Request) -> 
         kind.key(identifier)
     except ValueError as exc:
         raise HTTPException(400, "Invalid approval") from exc
-    await kind.expire(
-        BatchBridge(services.settings, services.repository),
-        GCSStorage(services.settings.gcs_bucket), identifier,
-    )
+    try:
+        await kind.expire(
+            BatchBridge(services.settings, services.repository),
+            GCSStorage(services.settings.gcs_bucket), identifier,
+        )
+    except approvals.Busy:
+        # A decision or poll holds the record briefly; Cloud Tasks retries the expiry.
+        raise HTTPException(503, "Approval is being updated; retry") from None
     return {"status": "checked"}
 
 

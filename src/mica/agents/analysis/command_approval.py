@@ -366,7 +366,9 @@ async def expire_record(
 
 
 async def expire(bridge: BatchBridge, storage: Storage, event_id: str) -> None:
-    async with approvals.lease(bridge, f"command-approval:{event_id}", seconds=240):
+    async with approvals.lease(
+        bridge, f"command-approval:{event_id}", seconds=240, busy_error=approvals.Busy
+    ):
         saved = await asyncio.to_thread(approvals.load_json, storage, key(event_id))
         record = await bridge.repository.get_connector_state(f"claude-event:{event_id}")
         if saved and record:

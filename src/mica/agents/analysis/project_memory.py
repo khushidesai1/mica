@@ -181,6 +181,25 @@ def file_limit(path: str, settings: Settings) -> int:
     return 64 * 1024 if "recipes/" in path else settings.memory_file_kb * 1024
 
 
+def near_limit(path: str, text: str, settings: Settings) -> bool:
+    """A full entry makes every later save that touches it fail, so it needs headroom."""
+    return len(text.encode()) > 0.85 * file_limit(path, settings)
+
+
+def oversized(
+    changes: dict[str, str | None], settings: Settings, attribution: str,
+) -> dict[str, dict[str, int]]:
+    """Measure replacements as they would be saved, so a model can fix them in the same call."""
+    over: dict[str, dict[str, int]] = {}
+    for path, text in changes.items():
+        if not isinstance(text, str):
+            continue
+        size, limit = len(normalize(path, text, attribution).encode()), file_limit(path, settings)
+        if size > limit:
+            over[path] = {"bytes": size, "limit_bytes": limit, "bytes_to_remove": size - limit}
+    return over
+
+
 def normalize(path: str, text: str, attribution: str) -> str:
     """Supply mechanical metadata without changing an already valid entry."""
     if (

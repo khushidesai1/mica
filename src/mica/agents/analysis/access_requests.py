@@ -509,7 +509,7 @@ async def _handle(
 
 
 async def expire(bridge: BatchBridge, storage: Storage, request_id: str) -> None:
-    async with approvals.lease(bridge, key(request_id)):
+    async with approvals.lease(bridge, key(request_id), busy_error=approvals.Busy):
         raw = await bridge.repository.get_connector_state(key(request_id))
         if not raw:
             return

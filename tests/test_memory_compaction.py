@@ -272,6 +272,27 @@ def test_index_pressure_working_set_has_titles_headers_sizes_and_no_bodies():
     assert len(json.dumps(context)) <= settings.memory_compaction_chars - 4000
 
 
+async def test_full_entry_is_not_deferred_by_index_pressure_and_fits_in_one_call(monkeypatch):
+    from test_memory_editor import mock_model, snapshot
+
+    from mica.agents.analysis.config import Settings
+
+    def reply(text, n):
+        return {"content": [{"type": "tool_use", "id": f"t{n}", "name": "compact",
+                             "input": {"changes": {"open.md": text}}}]}
+
+    settings, requests = Settings(_env_file=None, memory_index_target_chars=500), []
+    files = {p: f.text for p, f in index_snapshot(settings).files.items()}
+    base = snapshot(files | {"open.md": "o" * 14500})
+    context, _ = compact.working_set(base, settings)
+    assert list(context["files"]) == ["open.md"]
+    mock_model(monkeypatch, [reply("o" * 17000, 1), reply("Pending work.\n", 2)], requests)
+    changes = await compact.compact("k", "m", context, snapshot=base, settings=settings)
+    feedback = json.loads(requests[1]["messages"][-1]["content"][0]["content"])
+    assert feedback["error"] == "file_limit" and feedback["files"]["open.md"]["bytes_to_remove"]
+    assert changes == {"open.md": "Pending work.\n"}
+
+
 def test_index_metadata_pages_within_context_and_conflicts_take_priority():
     from mica.agents.analysis.config import Settings
 
