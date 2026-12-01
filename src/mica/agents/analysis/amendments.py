@@ -323,7 +323,7 @@ async def expire_record(bridge: BatchBridge, event_id: str, record: dict[str, An
 
 
 async def expire(bridge: BatchBridge, storage: Storage, event_id: str) -> None:
-    async with approvals.lease(bridge, f"claude-poll:{event_id}"):
+    async with approvals.lease(bridge, f"claude-poll:{event_id}", busy_error=approvals.Busy):
         record = await bridge.repository.get_connector_state(f"claude-event:{event_id}")
         if (record and record.get("amendable") and record.get("amendment_expires")
                 and approvals.expired(record["amendment_expires"])):

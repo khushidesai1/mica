@@ -28,6 +28,7 @@ from .storage import Storage
 
 if TYPE_CHECKING:
     from .batch import BatchBridge
+    from .config import Settings
 
 EDITOR_RULES = """Maintain shared project memory after this conversation turn.
 Save reusable facts and current work with supporting details. Attribute statements to the speaker
@@ -72,6 +73,11 @@ EDIT_PATH = re.compile(
     r"(?:data|results)/[A-Za-z0-9][A-Za-z0-9_-]{0,79}\.md)"
 )
 FAILED_TURN_PATHS = ("open.md", "lessons.md")
+FIT = (
+    "Return the complete revised proposal. Shrink each listed file by at least bytes_to_remove: "
+    "drop resolved or superseded items and repeated wording, or move topic detail to its own "
+    "data/ or results/ entry. Never truncate."
+)
 EDITOR_VERSION = 3
 EDITOR_ATTEMPTS = 3
 EDITOR_RETRY_SECONDS = 3600
@@ -156,8 +162,25 @@ def validate_changes(bridge: BatchBridge, changes: dict[str, str]) -> None:
 async def edit(
     key: str, model: str, context: dict[str, Any], *,
     snapshot: project_memory.Snapshot | None = None, budget: int = 32000,
+    settings: Settings | None = None,
 ) -> dict[str, str]:
     schema = Edits.model_json_schema()
+    attribution = (
+        f"Speaker: {context.get('speaker', 'unknown')}; {context.get('date', '')}; "
+        "post-turn editor"
+    )
+    over: dict[str, dict[str, int]] = {}
+
+    def review(value: Any, seen: set[str]) -> dict[str, Any] | None:
+        # A full file would fail validation after the call; let the model fit it now.
+        nonlocal over
+        try:
+            changes = Edits.model_validate(value).changes
+        except ValidationError:
+            return None
+        over = project_memory.oversized(dict(changes), settings, attribution) if settings else {}
+        return {"error": "file_limit", "files": over, "instruction": FIT} if over else None
+
     if context.get("thread"):
         schema["required"] = ["thread"]
         schema["properties"]["thread"] = {"$ref": "#/$defs/Prose"}
@@ -178,9 +201,11 @@ async def edit(
                 if snapshot else context.get("files", {})
             ),
             remaining_chars=budget - memory_reads.chars(context.get("files", {})),
-            timeout=240, allow_reads=context.get("success") is not False,
+            timeout=240, allow_reads=context.get("success") is not False, review=review,
         )
     except memory_reads.ModelError as exc:
+        if str(exc) == "final_rejected":
+            raise EditorError("file_limit", tuple(over)) from None
         raise EditorError(
             "output_limit" if str(exc) == "output_limit" else "incomplete_output"
         ) from None
@@ -204,12 +229,7 @@ async def edit(
     if unseen:
         raise EditorError("unseen_file", unseen)
     result = {
-        path: project_memory.normalize(
-            path, text,
-            f"Speaker: {context.get('speaker', 'unknown')}; "
-            f"{context.get('date', '')}; post-turn editor",
-        )
-        for path, text in changes.items()
+        path: project_memory.normalize(path, text, attribution) for path, text in changes.items()
     }
     if edits.thread:
         result["_thread"] = edits.thread.model_dump_json()
@@ -263,7 +283,7 @@ async def editor_proposal(
         changes = dict(await edit(
             bridge.app.anthropic_api_key.get_secret_value(),
             bridge.settings.memory_model or bridge.settings.model, context,
-            snapshot=base, budget=budget,
+            snapshot=base, budget=budget, settings=bridge.settings,
         ))
         validate_changes(bridge, changes)
         # An omitted repair means the latest file already covers (or supersedes)
@@ -273,7 +293,7 @@ async def editor_proposal(
             if path in base.files:
                 changes.setdefault(path, base.files[path].text)
     except EditorError as exc:
-        cached["editor_feedback"] = {"reason": exc.reason}
+        cached["editor_feedback"] = {"reason": exc.reason, "paths": list(exc.paths)}
         if exc.paths:
             cached["editor_required"] = sorted(
                 set(cached.get("editor_required", [])) | set(exc.paths)
@@ -457,7 +477,7 @@ async def process(bridge: BatchBridge, event_id: str, storage: Storage) -> None:
                 try:
                     validate_changes(bridge, cached["changes"])
                 except EditorError as exc:
-                    cached["editor_feedback"] = {"reason": exc.reason}
+                    cached["editor_feedback"] = {"reason": exc.reason, "paths": list(exc.paths)}
                     cached["editor_required"] = sorted(
                         set(cached.get("editor_required", [])) | set(exc.paths)
                     )

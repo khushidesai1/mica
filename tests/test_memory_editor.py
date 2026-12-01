@@ -301,7 +301,7 @@ async def test_unseen_topic_feedback_is_durable_and_repairs_next_attempt(chat, m
         if len(calls) == 1:
             assert "results/topic.md" not in context["files"]
             raise memory_tasks.EditorError("unseen_file", ("results/topic.md",))
-        assert context["editor_feedback"] == {"reason": "unseen_file"}
+        assert context["editor_feedback"]["reason"] == "unseen_file"
         assert "results/topic.md" in context["files"]
         return compact_edit()
 
@@ -430,7 +430,7 @@ async def test_oversized_utf8_proposal_repairs_before_any_commit(chat, monkeypat
         assert context["file_limit_bytes"] == 16384
         if len(calls) == 1:
             return {**compact_edit(), "open.md": oversized}
-        assert context["editor_feedback"] == {"reason": "file_limit"}
+        assert context["editor_feedback"] == {"reason": "file_limit", "paths": ["open.md"]}
         return {**compact_edit(), "open.md": OPEN + "Pending request.\n"}
 
     monkeypatch.setattr(memory_tasks, "edit", edit)
@@ -446,6 +446,29 @@ async def test_oversized_utf8_proposal_repairs_before_any_commit(chat, monkeypat
     assert (await chat.repository.get_connector_state("claude-event:" + event))[
         "memory_editor_done"
     ]
+
+
+async def test_full_open_file_gets_byte_feedback_and_fits_in_the_same_call(monkeypatch):
+    from mica.agents.analysis.config import Settings
+
+    def reply(text, n):
+        body = model_response({"open.md": text})
+        body["content"][0]["id"] = f"t{n}"
+        return body
+
+    settings, requests = Settings(_env_file=None), []
+    context = {"files": {"open.md": OPEN}, "speaker": "Alice", "date": "2026-12-01"}
+    base = snapshot({"open.md": OPEN})
+    full = OPEN + "x" * 17000
+    replies = [reply(full, 0), reply(OPEN + "Fits.\n", 1)] + [reply(full, n) for n in range(3)]
+    mock_model(monkeypatch, replies, requests)
+    result = await memory_tasks.edit("k", "m", context, snapshot=base, settings=settings)
+    feedback = json.loads(requests[1]["messages"][-1]["content"][0]["content"])
+    assert feedback["files"]["open.md"]["bytes_to_remove"] > 0
+    assert result["open.md"] == OPEN + "Fits.\n"
+    with pytest.raises(memory_tasks.EditorError) as error:
+        await memory_tasks.edit("k", "m", context, snapshot=base, settings=settings)
+    assert (error.value.reason, error.value.paths) == ("file_limit", ("open.md",))
 
 
 async def test_cached_oversized_proposal_rebases_after_partial_thread_save(chat, monkeypatch):
@@ -469,7 +492,7 @@ async def test_cached_oversized_proposal_rebases_after_partial_thread_save(chat,
     async def edit(_key, _model, context, **kwargs):
         assert context["files"]["open.md"] == OPEN
         assert context["user"] == original["context"]["user"]
-        assert context["editor_feedback"] == {"reason": "file_limit"}
+        assert context["editor_feedback"] == {"reason": "file_limit", "paths": ["open.md"]}
         return {
             "_thread": thread_memory.Prose(paraphrase="Different model wording").model_dump_json(),
             "open.md": OPEN + "Original request remains pending.\n",
@@ -529,7 +552,7 @@ async def test_conflict_repairs_only_unsaved_edits_preserving_thread(
     async def repair(_key, _model, context, **kwargs):
         assert context["files"]["open.md"] == newer
         assert context["repair_paths"] == ["open.md"]
-        assert context["editor_feedback"] == {"reason": "conflict"}
+        assert context["editor_feedback"]["reason"] == "conflict"
         return {
             "_thread": thread_memory.Prose(paraphrase="Changed wording").model_dump_json(),
             **({} if already_covered else {"open.md": newer + pending}),

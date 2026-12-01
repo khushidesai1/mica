@@ -105,6 +105,10 @@ async def test_expiry_endpoint_requires_task_dispatcher(bridge, monkeypatch, all
         result = await slack_analysis.expire_approval("write", "a" * 32, request)
         assert result == {"status": "checked"}
         callback.assert_awaited_once()
+        callback.side_effect = approvals.Busy("Request is being updated. Try again shortly.")
+        with pytest.raises(HTTPException) as error:
+            await slack_analysis.expire_approval("write", "a" * 32, request)
+        assert error.value.status_code == 503
     else:
         with pytest.raises(HTTPException) as error:
             await slack_analysis.expire_approval("write", "a" * 32, request)
