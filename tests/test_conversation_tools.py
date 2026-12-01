@@ -814,3 +814,28 @@ async def test_conversation_status_is_literal_and_email_has_no_progress(turn):
         await bridge.notify(event_id, record, "replying", "Next public note.")
     bridge.test_slack.chat_update.assert_not_called()
     bridge.test_slack.chat_postMessage.assert_not_called()
+
+
+async def test_transfer_children_wait_on_a_held_project_lock(turn, monkeypatch):
+    from mica.agents.analysis import approvals, transfers
+
+    bridge, _, record, _ = turn
+    record["payload"]["event"]["text"] = "Transfer TMA7 and TMA8 to gs://lab-data/raw/"
+    client = Client(
+        tools(("propose_transfer", {"sample": "TMA7"}), ("propose_transfer", {"sample": "TMA8"})),
+        reply("Both transfer previews are on their way."),
+    )
+    assert (await run(turn, client)).route == "reply"
+    first, second = record["in_turn_children"]
+    held = AsyncMock(side_effect=approvals.Busy("Another transfer in this project is starting."))
+    monkeypatch.setattr(transfers.Transfers, "request", held)
+    assert await bridge.process(first, 0) != "failed"
+    waiting = await bridge.repository.get_connector_state(f"claude-event:{first}")
+    assert waiting["status"] == "pending" and waiting["routing_retry_at"] > 0
+    started = AsyncMock(return_value="Preparing your AtoMx transfer request.")
+    monkeypatch.setattr(transfers.Transfers, "request", started)
+    waiting["routing_retry_at"] = 0
+    await bridge.repository.set_connector_state(f"claude-event:{first}", waiting)
+    assert await bridge.process(first, 1) == "complete"
+    assert await bridge.process(second, 0) == "complete"
+    assert [c.args[3].sample for c in started.await_args_list] == ["TMA7", "TMA8"]
