@@ -152,11 +152,16 @@ async def test_share_not_as_owner_reaches_confirmation_card(turn, monkeypatch, p
     if prior:
         record["intent_prior_request"] = request
     sdk = Client(tool("propose_command", operation="share", selector="liver",
-                      target="bob@example.com", scope="collaborator"))
+                      target="bob@example.com", scope="collaborator"),
+                 reply("The confirmation card is in this thread."))
     monkeypatch.setattr(conversation, "AsyncAnthropic", lambda **kw: sdk)
     monkeypatch.setattr(command_approval, "AsyncWebClient", lambda **kw: bridge.test_slack)
     assert await direct.handle(bridge, event_id, record, bridge.store)
-    row = json.loads(bridge.store.get(command_approval.key(event_id))[0])
+    # The card comes from a child event that rechecks the same user-supplied values.
+    (child,) = record["in_turn_children"]
+    saved = await bridge.repository.get_connector_state(f"claude-event:{child}")
+    assert await direct.handle(bridge, child, saved, bridge.store)
+    row = json.loads(bridge.store.get(command_approval.key(child))[0])
     assert row["state"] == "pending" and row["command"]["name"] == "share"
     assert "collaborator access" in str(bridge.test_slack.chat_update.call_args)
     assert not Registry(bridge.store).load().can_use(bridge.pid, "bob@example.com")
