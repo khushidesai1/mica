@@ -63,8 +63,8 @@ async def test_editor_has_time_for_large_response(chat, monkeypatch):
         return timeout(seconds)
 
     async def slow_model(*args, **kwargs):
-        # The full-file writer can spend 240 seconds generating a large proposal.
-        assert budgets[-1] > 240
+        # The full-file writer can spend 420 seconds on a proposal and one size repair.
+        assert budgets[-1] > 420
         await asyncio.sleep(0)
         return compact_edit()
 
@@ -73,7 +73,7 @@ async def test_editor_has_time_for_large_response(chat, monkeypatch):
     event = await chat.accept(payload(text="Explain this result"))
     await chat.process(event, 0)
     await memory_tasks.process(chat, event, chat.store)
-    assert 270 in budgets
+    assert 510 in budgets
 
 
 async def test_worker_slot_released_before_memory_enqueue(bridge, monkeypatch):
@@ -135,11 +135,12 @@ async def test_editor_budget_leaves_time_for_commit_and_verification(monkeypatch
 
     monkeypatch.setattr(memory_reads.httpx, "AsyncClient", client)
     await memory_tasks.edit("test", "model", {})
-    assert budgets == [240]  # Within the 270-second process and 300-second dispatch.
+    assert budgets == [420]  # Within the 510-second process and 540-second dispatch.
 
 
 @pytest.mark.parametrize("route,deadline", [
-    ("memory", "300s"), ("process", "900s"), ("session-import", "180s"),
+    ("memory", "540s"), ("memory-compact", "330s"), ("process", "900s"),
+    ("session-import", "180s"),
 ])
 async def test_queue_deadline_covers_memory_writer_without_changing_other_tasks(
     settings, monkeypatch, route, deadline

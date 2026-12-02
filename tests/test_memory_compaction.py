@@ -426,6 +426,10 @@ def test_demotion_rejects_core_required_archived_and_missing_entries():
             compact.validate(base, {path: None}, settings, set(),
                              required_paths=frozenset({"recipes/active.md"}))
     compact.validate(base, {"data/fact.md": None}, settings, set())
+    compact.validate(base, {"results/split-out.md": NOTE}, settings, set())
+    for path in ("data/fact.md", "notes.md", "recipes/new.md"):
+        with pytest.raises(ValueError, match="outside_working_set"):
+            compact.validate(base, {path: NOTE}, settings, set())
 
 
 async def test_repeated_index_pressure_obeys_cooldown_and_hourly_budget(chat, monkeypatch):
