@@ -26,10 +26,15 @@ async def replace_message(
     channel: str, thread: str | None, text: str, blocks: list[dict[str, Any]],
     *, adopt: bool,
 ) -> None:
-    """One durable message per transfer; ambiguous first posts are reconciled, never duplicated."""
+    """One durable message per transfer; ambiguous first posts are reconciled, never duplicated.
+
+    A user ID as the channel (shared-channel requests) posts in the app DM; the DM ID Slack
+    returns becomes the card's channel for updates and button checks.
+    """
     from . import approvals
 
     key = message_key(event_id)
+    recipient = channel if re.fullmatch(r"[UW][A-Z0-9]+", channel) else ""
     async with approvals.lease(bridge, key, busy_error=RuntimeError):
         saved = await bridge.repository.get_connector_state(key)
         content = hashlib.sha256(json.dumps([text, blocks], sort_keys=True).encode()).hexdigest()
@@ -40,16 +45,19 @@ async def replace_message(
                 "channel": channel, "thread": thread,
                 "ts": original if re.fullmatch(r"\d+\.\d+", original) else "",
                 "state": "ready", "started": time.time(),
+                **({"recipient": recipient} if recipient else {}),
             }
             await bridge.repository.set_connector_state(key, saved)
-        if saved["channel"] != channel or saved["thread"] != thread:
+        if saved.get("recipient", saved["channel"]) != channel or saved["thread"] != thread:
             raise PermissionError("The private transfer conversation changed.")
         if saved.get("content") == content:
             return
-        if not saved["ts"] and saved["state"] == "sending":
+        # Until Slack returns the DM ID, an ambiguous first post cannot be looked up; the
+        # repost is safe because buttons only act on the recorded card's channel and ts.
+        if not saved["ts"] and saved["state"] == "sending" and saved["channel"] != recipient:
             who = await client.auth_test()
             args: dict[str, Any] = dict(
-                channel=channel, oldest=str(saved["started"] - 10),
+                channel=saved["channel"], oldest=str(saved["started"] - 10),
                 latest=str(saved["started"] + 300), inclusive=True, limit=100,
             )
             history = (
@@ -68,13 +76,15 @@ async def replace_message(
             await bridge.repository.set_connector_state(key, saved)
         transport = SlackTransport(client)
         if saved["ts"]:
-            await transport.update(channel=channel, ts=saved["ts"], text=text, blocks=blocks)
+            await transport.update(
+                channel=saved["channel"], ts=saved["ts"], text=text, blocks=blocks
+            )
         else:
             saved.update(state="sending", started=time.time())
             await bridge.repository.set_connector_state(key, saved)
             try:
                 result = await transport.post(
-                    channel=channel, thread_ts=thread, text=text, blocks=blocks,
+                    channel=saved["channel"], thread_ts=thread, text=text, blocks=blocks,
                     client_msg_id=identifier, unfurl_links=False, unfurl_media=False,
                 )
             except SlackApiError:
@@ -85,6 +95,11 @@ async def replace_message(
             posted = str(result.get("ts", ""))
             if not re.fullmatch(r"\d+\.\d+", posted):
                 raise RuntimeError("Transfer message receipt is unavailable.")
+            if saved["channel"] == recipient:
+                dm = str(result.get("channel", ""))
+                if not re.fullmatch(r"D[A-Z0-9]+", dm):
+                    raise PermissionError("A one-to-one private conversation is required.")
+                saved["channel"] = dm
             saved["ts"] = posted
         saved.update(state="sent", content=content)
         await bridge.repository.set_connector_state(key, saved)

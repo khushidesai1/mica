@@ -192,8 +192,10 @@ async def test_shared_request_approval_belongs_to_delivered_private_card(
     monkeypatch.setattr(
         access, "resolve", lambda *args: SimpleNamespace(email=OWNER, private=False)
     )
-    service.bridge.test_slack.conversations_open.return_value = {"channel": {"id": "DPRIVATE"}}
+    service.bridge.test_slack.chat_postMessage.return_value = {"channel": "DPRIVATE", "ts": "9.0"}
     await service.notify(p, "Review transfer", ("confirm", "cancel"))
+    service.bridge.test_slack.conversations_open.assert_not_awaited()
+    assert service.bridge.test_slack.chat_postMessage.call_args.kwargs["channel"] == "U1"
     await transfer_interactions.handle(service, action(p, channel={"id": "CPROJECT"}))
     service.schedule.assert_not_awaited()
     await transfer_interactions.handle(service, action(p, channel={"id": "DPRIVATE"}))
