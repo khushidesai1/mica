@@ -170,9 +170,7 @@ def record_exchange(
 
 async def finish(bridge: BatchBridge, event_id: str, record: dict[str, Any], reply: str) -> bool:
     await bridge.notify(event_id, record, "complete", reply)
-    # A personal reply went to the requester's DM; the shared thread shows its pointer.
-    shown = record.get("terminal_reply", reply) if surface.personal(record) else reply
-    if record.get("notice_text") != shown:
+    if record.get("notice_text") != reply:
         raise RuntimeError("Slack reply delivery failed; retry the saved response")
     record["status"] = "complete"
     return True
@@ -247,10 +245,6 @@ async def dispatch_command(
         if not grant.email:
             return await finish(bridge, event_id, record, access.deny_text(grant))
         command_intent.private_reply(record, grant)
-        if not commands.spec(cmd.name).handoff:
-            # Status replies carry account data. Handoffs send their link privately and
-            # reply only that they did, which the shared thread may see.
-            surface.mark_personal(record, grant.email)
         from . import connection_providers
 
         connection_reply = await connection_providers.command(
@@ -1023,7 +1017,11 @@ async def handle(
         await bridge.notify(event_id, record, "replying", "Mica is thinking")
         from . import transfer_browse
 
-        private_transfer_context = transfer_browse.private_context(bridge, record, grant)
+        # Transfer history is project work: DMs and project channels see it, email with
+        # outside recipients does not.
+        private_transfer_context = (
+            transfer_browse.private_context(bridge, record, grant) or surface.shared_slack(record)
+        )
         model_context = {
             **message_context(record),
             "active_work": record.get("active_work"),

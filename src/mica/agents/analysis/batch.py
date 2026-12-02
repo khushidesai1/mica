@@ -340,13 +340,6 @@ class BatchBridge:
             return
 
         if phase in {"complete", "failed", "denied", "cancelled"}:
-            if surface.personal(record):
-                # The requester's own data goes to their DM. The shared thread, its history
-                # and project memory keep only the pointer or the delivery failure.
-                from .connections import deliver_personal_reply
-
-                text = await deliver_personal_reply(self, event_id, record, phase, text)
-                activity_title = ""
             record["terminal_reply"] = text
         native_session = agent_session.eligible(self, record)
         if (native_session and not activity_title

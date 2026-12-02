@@ -586,8 +586,8 @@ async def run(
             backchannel.TOOL, "propose_gcs_operations", "task_queue", "propose_transfer",
         }]
     if not transfer_browse.offered(bridge, record, grant):
-        # Export names and personal request history reach only the requester: never
-        # unattended turns or shared email. In a shared Slack thread the reply goes by DM.
+        # Project channels see transfer reads like any project work. Unattended turns and
+        # email with outside recipients never do.
         tool_specs = [t for t in tool_specs if t["name"] not in transfer_browse.TOOLS]
     if record.get("workflow_parent"):
         tool_specs = [t for t in tool_specs if t["name"] in {
@@ -778,9 +778,6 @@ async def run(
                     if final
                     else {"type": "auto"}
                 )
-            if surface.personal(record):
-                # After a private read, nothing streams or narrates into the shared thread.
-                streaming.enabled = False
             if not has_note:
                 await bridge.notify(event_id, record, "replying", "Mica is thinking")
             async with asyncio.timeout_at(deadline):
@@ -873,10 +870,7 @@ async def run(
                                 task_graph.Call)
                     ):
                         raise ValueError("Use a separate thread for shared project operations.")
-                    note = (
-                        "" if surface.personal(record)
-                        else progress_note(blocks, thinking_updates=updates_enabled)
-                    )
+                    note = progress_note(blocks, thinking_updates=updates_enabled)
                     has_note = has_note or bool(note)
                     title = {
                         "no_reply": "",

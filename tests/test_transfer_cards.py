@@ -180,27 +180,38 @@ async def test_request_hands_existing_activity_message_to_transfer_controller(
     client.chat_update.assert_awaited_once()
 
 
-async def test_shared_request_approval_belongs_to_delivered_private_card(
+async def test_channel_card_is_visible_but_only_the_requester_can_approve(
     transfer, private_record, monkeypatch
 ):
     from mica.agents.analysis import access
 
     service, p = transfer
-    private_record["payload"]["event"].update(channel="CPROJECT", channel_type="channel")
+    private_record["payload"]["event"].update(
+        channel="CPROJECT", channel_type="channel", thread_ts="1.0"
+    )
     await service.repo.set_connector_state("claude-event:" + EID, private_record)
     p["channel"] = "CPROJECT"
     monkeypatch.setattr(
         access, "resolve", lambda *args: SimpleNamespace(email=OWNER, private=False)
     )
-    service.bridge.test_slack.chat_postMessage.return_value = {"channel": "DPRIVATE", "ts": "9.0"}
+    slack = service.bridge.test_slack
+    slack.chat_postMessage.return_value = {"channel": "CPROJECT", "ts": "9.0"}
     await service.notify(p, "Review transfer", ("confirm", "cancel"))
-    service.bridge.test_slack.conversations_open.assert_not_awaited()
-    assert service.bridge.test_slack.chat_postMessage.call_args.kwargs["channel"] == "U1"
-    await transfer_interactions.handle(service, action(p, channel={"id": "CPROJECT"}))
+    card = slack.chat_postMessage.call_args.kwargs
+    assert card["channel"] == "CPROJECT" and card["thread_ts"] == "1.0"
+    assert "Only they can approve" in json.dumps(card["blocks"]) and "<@U1>" in json.dumps(
+        card["blocks"]
+    )
+    # A labmate sees the card; their click is refused and told who can act.
+    await transfer_interactions.handle(
+        service, action(p, user={"id": "U2"}, channel={"id": "CPROJECT"})
+    )
     service.schedule.assert_not_awaited()
-    await transfer_interactions.handle(service, action(p, channel={"id": "DPRIVATE"}))
+    told = slack.chat_postEphemeral.call_args.kwargs
+    assert told["user"] == "U2" and "Only <@U1>, who requested this transfer" in told["text"]
+    await transfer_interactions.handle(service, action(p, channel={"id": "CPROJECT"}))
     assert (await service.pending(EID))["state"] == "submitting"
-    assert service.bridge.test_slack.chat_update.call_args.kwargs["channel"] == "DPRIVATE"
+    assert slack.chat_update.call_args.kwargs["channel"] == "CPROJECT"
 
 
 async def test_approved_once_and_current_card_becomes_queued_status(transfer):

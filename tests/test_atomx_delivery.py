@@ -1,6 +1,8 @@
 """Private AtoMx delivery works with existing DMs and terminates permanent refusals."""
 
 # ruff: noqa: F811
+
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -150,7 +152,50 @@ async def test_non_dm_post_response_is_rejected(bridge, private_record):
     assert bridge.test_slack.chat_postMessage.call_args.kwargs["channel"] == "U1"
 
 
-async def test_shared_request_card_moves_to_returned_dm_for_updates(
+async def test_channel_request_card_stays_in_its_thread(bridge, private_record, monkeypatch):
+    bridge.app.signed_link_secret = KEY
+    monkeypatch.setattr(access, "resolve", lambda *args: SimpleNamespace(email=A, private=False))
+    private_record["payload"]["event"].update(
+        channel="CPROJECT", channel_type="channel", thread_ts="1.0"
+    )
+    await bridge.repository.set_connector_state("claude-event:event", private_record)
+    bridge.test_slack.chat_postMessage.return_value = {"channel": "CPROJECT", "ts": "3.0"}
+    pending = {"id": "event", "state": "prepare", "requested_by": A, "attempt": 0,
+               "slack_user": "U1"}
+    sender = transfers.Transfers(bridge, bridge.store)
+    await sender.notify(pending, "Preparing your transfer details…", ("cancel",))
+    await sender.notify(pending, "Checking AtoMx…", ("cancel",))
+    bridge.test_slack.chat_postMessage.assert_awaited_once()
+    posted = bridge.test_slack.chat_postMessage.call_args.kwargs
+    assert posted["channel"] == "CPROJECT" and posted["thread_ts"] == "1.0"
+    assert bridge.test_slack.chat_update.call_args.kwargs["channel"] == "CPROJECT"
+    saved = await bridge.repository.get_connector_state(atomx_delivery.message_key("event"))
+    assert saved["channel"] == "CPROJECT" and saved["ts"] == "3.0" and "recipient" not in saved
+
+
+async def test_card_an_earlier_release_put_in_the_dm_keeps_updating_there(
+    bridge, private_record, monkeypatch
+):
+    monkeypatch.setattr(access, "resolve", lambda *args: SimpleNamespace(email=A, private=False))
+    private_record["payload"]["event"].update(
+        channel="CPROJECT", channel_type="channel", thread_ts="1.0"
+    )
+    await bridge.repository.set_connector_state("claude-event:event", private_record)
+    await bridge.repository.set_connector_state(atomx_delivery.message_key("event"), {
+        "channel": "DPRIVATE", "recipient": "U1", "thread": None, "ts": "3.0",
+        "state": "sent", "started": 0, "content": "old",
+    })
+    pending = {"id": "event", "state": "inventory", "requested_by": A, "attempt": 0,
+               "slack_user": "U1"}
+    await transfers.Transfers(bridge, bridge.store).notify(pending, "Checking AtoMx…", ("cancel",))
+    bridge.test_slack.chat_postMessage.assert_not_awaited()
+    assert bridge.test_slack.chat_update.call_args.kwargs["channel"] == "DPRIVATE"
+    assert not (await bridge.repository.get_connector_state("transfer-pending:event") or {}).get(
+        "undeliverable"
+    )
+
+
+async def test_channel_sign_in_link_goes_only_to_the_requesters_dm(
     bridge, private_record, monkeypatch
 ):
     bridge.app.signed_link_secret = KEY
@@ -159,18 +204,20 @@ async def test_shared_request_card_moves_to_returned_dm_for_updates(
         channel="CPROJECT", channel_type="channel", thread_ts="1.0"
     )
     await bridge.repository.set_connector_state("claude-event:event", private_record)
-    bridge.test_slack.conversations_open.side_effect = refusal()
-    bridge.test_slack.chat_postMessage.return_value = {"channel": "DPRIVATE", "ts": "3.0"}
-    pending = {"id": "event", "state": "prepare", "requested_by": A, "attempt": 0}
+    bridge.test_slack.chat_postMessage.side_effect = lambda **kw: {
+        "channel": "DPRIVATE" if kw["channel"] == "U1" else kw["channel"], "ts": "3.0",
+    }
+    pending = {"id": "event", "state": "login", "requested_by": A, "attempt": 0,
+               "slack_user": "U1"}
     sender = transfers.Transfers(bridge, bridge.store)
-    await sender.notify(pending, "Preparing your transfer details…", ("cancel",))
-    await sender.notify(pending, "Checking AtoMx…", ("cancel",))
-    bridge.test_slack.conversations_open.assert_not_awaited()
-    bridge.test_slack.chat_postMessage.assert_awaited_once()
-    assert bridge.test_slack.chat_postMessage.call_args.kwargs["channel"] == "U1"
-    assert bridge.test_slack.chat_update.call_args.kwargs["channel"] == "DPRIVATE"
-    saved = await bridge.repository.get_connector_state(atomx_delivery.message_key("event"))
-    assert saved["channel"] == "DPRIVATE" and saved["ts"] == "3.0" and saved["recipient"] == "U1"
+    await sender.notify(pending, "Use the secure form to connect your AtoMx account.",
+                        ("login", "cancel"))
+    posts = [c.kwargs for c in bridge.test_slack.chat_postMessage.call_args_list]
+    [link] = [p for p in posts if p["channel"] == "U1"]
+    [card] = [p for p in posts if p["channel"] == "CPROJECT"]
+    assert "/integrations/atomx#" in link["text"]
+    assert "/integrations/atomx" not in json.dumps(card)
+    assert "Waiting for <@U1> to connect AtoMx" in json.dumps(card["blocks"])
 
 
 async def test_permanent_refusal_on_replay_fails_transfer_instead_of_looping(

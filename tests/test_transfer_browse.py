@@ -204,23 +204,21 @@ async def test_missing_folder_names_the_path_and_no_login_opens_no_connection(
     assert len(logins) == 1  # Only the first call reached the server.
 
 
-async def test_shared_slack_reads_go_private_and_unattended_turns_get_nothing(private, bridge):
+async def test_project_channels_read_transfers_and_unattended_turns_get_nothing(private, bridge):
     bridge, record, grant, server, _ = private
     channel = {**record, "payload": payload(channel="C1", channel_type="channel")}
     shared = access.resolve(bridge.app, bridge.settings, bridge.store, channel)
     assert not transfer_browse.private_context(bridge, channel, shared)
-    assert transfer_browse.offered(bridge, channel, shared)
-    await transfer_browse.run(bridge, bridge.store, shared, channel, transfer_browse.Status())
-    # The read happened in a shared thread, so this request's replies go to the requester.
-    assert channel["personal_reply"] == OWNER and surface.personal(channel)
-    assert not surface.personal(record)
+    assert surface.shared_slack(channel) and transfer_browse.offered(bridge, channel, shared)
+    result = await transfer_browse.run(
+        bridge, bridge.store, shared, channel, transfer_browse.Status()
+    )
+    assert "requests" in result
     for unattended in ({"ambient": True}, {"private_contribution": True}):
         turn = {**channel, **unattended}
-        turn.pop("personal_reply")
         assert not transfer_browse.offered(bridge, turn, shared)
-        with pytest.raises(ValueError, match="only shown to the requester"):
+        with pytest.raises(ValueError, match="Slack project conversations"):
             await transfer_browse.run(bridge, bridge.store, shared, turn, transfer_browse.Status())
-        assert "personal_reply" not in turn
     bridge.settings.transfer_browse = False
     with pytest.raises(ValueError, match="not enabled"):
         await transfer_browse.run(bridge, bridge.store, grant, record, transfer_browse.Browse())
@@ -350,9 +348,7 @@ def channel_turn(bridge, record):
     return grant
 
 
-async def test_channel_read_makes_the_reply_private_and_stops_narration(private, monkeypatch):
-    from mica.agents.analysis import answer_stream
-
+async def test_channel_turn_reads_transfers_and_answers_in_the_thread(private, monkeypatch):
     bridge, record, _grant, _server, _ = private
     grant = channel_turn(bridge, record)
     notes = []
@@ -373,12 +369,10 @@ async def test_channel_read_makes_the_reply_private_and_stops_narration(private,
         reply("EXP_SECRET details."),
     )
     decision = await run((bridge, record["event_id"], record, grant), client)
-    assert decision.reply == "EXP_SECRET details." and surface.personal(record)
+    assert decision.route == "reply" and decision.reply == "EXP_SECRET details."
     assert {"browse_atomx", "transfer_status"} <= {t["name"] for t in client.calls[0]["tools"]}
-    # Narration before the first private read is safe; nothing after it reaches the thread.
-    assert "Checking your transfers." in notes
-    assert not any("EXP_SECRET" in note for note in notes)
-    assert not answer_stream.AnswerStream(bridge, record["event_id"], record, grant).enabled
+    # Transfer work is project work: the channel follows the narration like any other turn.
+    assert "Checking your transfers." in notes and "TMA40 stopped in EXP_SECRET." in notes
 
 
 @pytest.mark.parametrize("change", ["ambient", "private_contribution", "disabled"])

@@ -247,9 +247,12 @@ async def deliver_private(
     blocks: list[dict[str, Any]] | None = None,
     replace: bool = False,
     item: str = "",
+    in_conversation: bool = False,
 ) -> None:
     """Send `text` to the verified requester alone: their DM or a sender-only email.
 
+    With `in_conversation`, a Slack item the project may see (a transfer card) stays in the
+    request's own thread instead, DM or channel. Links and credentials never use it.
     `item` names what is being delivered ("transfer update", "AtoMx connection link") so a
     refusal says what was held back instead of implying a lost login.
     """
@@ -283,13 +286,14 @@ async def deliver_private(
                 and event.get("channel_type") == "im"
                 and re.fullmatch(r"D[A-Z0-9]+", channel)
             )
-            if not in_request_dm:
-                # Shared channels must never receive credentials or approval links. chat:write
+            here = bool(in_request_dm or in_conversation)
+            if not here:
+                # Shared channels must never receive credentials or sign-in links. chat:write
                 # to the user ID posts in the app DM; conversations.open would need im:write.
                 channel = str(event.get("user", ""))
                 if not re.fullmatch(r"[UW][A-Z0-9]+", channel):
                     raise PermissionError("A one-to-one private conversation is required.")
-            thread = (event.get("thread_ts") or event["ts"]) if in_request_dm else None
+            thread = (event.get("thread_ts") or event["ts"]) if here else None
             if replace:
                 await replace_handler(
                     bridge,
@@ -300,7 +304,7 @@ async def deliver_private(
                     thread,
                     text,
                     blocks or [],
-                    adopt=bool(in_request_dm),
+                    adopt=here,
                 )
             else:
                 sent = await client.chat_postMessage(
@@ -311,7 +315,7 @@ async def deliver_private(
                     unfurl_links=False,
                     unfurl_media=False,
                 )
-                if not in_request_dm and not re.fullmatch(
+                if not here and not re.fullmatch(
                     r"D[A-Z0-9]+", str(sent.get("channel", ""))
                 ):
                     raise PermissionError("A one-to-one private conversation is required.")
@@ -344,41 +348,11 @@ async def deliver_private(
             "account_inactive",
             "user_disabled",
         }:
+            where = "here" if in_conversation else "by direct message"
             raise ValueError(
-                f"Slack wouldn't let me send you this {item} by direct message, so I stopped. "
+                f"Slack wouldn't let me send you this {item} {where}, so I stopped. "
                 "Nothing else changed. The operator needs to check Mica's Slack access."
             ) from None
         # No provider exceptions or link text in request error logs.
         raise RuntimeError(f"Private {label} delivery needs retry.") from None
 
-
-POINTER = "I sent you the details privately in our DM."
-
-
-async def deliver_personal_reply(
-    bridge: BatchBridge, event_id: str, record: dict[str, Any], phase: str, text: str
-) -> str:
-    """Send a personal reply from a shared Slack conversation to the requester's DM.
-
-    Returns what the shared conversation shows instead: a pointer, or why the private copy
-    could not be sent. Neither contains the reply.
-    """
-    from slack_sdk.web.async_client import AsyncWebClient
-
-    event = record["payload"]["event"]
-    where = f"<#{event['channel']}>" if re.fullmatch(r"[CG][A-Z0-9]+", event["channel"]) else ""
-    private = (f"Private reply to your request in {where}:\n\n" if where else "") + (
-        "🚩 " + text if phase in {"failed", "cancelled"} else text
-    )
-    try:
-        await deliver_private(
-            bridge, str(record["personal_reply"]), record, event_id, private,
-            f"reply:{phase}:{digest(text)}", namespace="reply", label="Mica",
-            client_factory=AsyncWebClient, failure_cause="slack_delivery_failed",
-            item="reply",
-        )
-    except ValueError as exc:
-        return str(exc)
-    except Exception:
-        return "I couldn't send your private reply just now. Please ask me again in a moment."
-    return POINTER

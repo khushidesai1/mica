@@ -25,7 +25,7 @@ GUIDANCE = (
         "or workflows such as transfer → segmentation → report. Include every requested item "
         "as an explicit task, with depends_on IDs for required inputs. Independent tasks may "
         "run together within capacity; failed steps block only their dependents. Each transfer "
-        "needs its source/destination proposal and retains private approval; analysis tasks "
+        "needs its source/destination proposal and the requester's approval; analysis tasks "
         "use ordinary compute and write approvals. Preserve user scope, budgets and constraints "
         "in every task. Do not promise a queue without creating it. Do not invent extra work, "
         "use a single worker to start transfers, or ask the user to repeat each sample. "

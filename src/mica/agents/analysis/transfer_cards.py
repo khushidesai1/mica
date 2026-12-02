@@ -1,9 +1,10 @@
-"""Requester-facing transfer approvals and compact activity, with literal source paths."""
+"""Transfer approvals and compact activity, with literal source paths, in the request's thread."""
 
 from __future__ import annotations
 
 import hashlib
 import json
+import re
 from datetime import UTC, datetime
 from html import unescape
 from typing import Any
@@ -98,8 +99,10 @@ def sections(label: str, value: str) -> list[dict[str, Any]]:
 
 
 def blocks(
-    p: dict[str, Any], text: str, buttons: tuple[str, ...], *, login_url: str = ""
+    p: dict[str, Any], text: str, buttons: tuple[str, ...], *, login_url: str = "",
+    requester: str = "",
 ) -> list[dict[str, Any]]:
+    """`requester` (a Slack user ID) is set when the card sits in a shared channel."""
     state = p["state"]
     request, preview, config = (p.get(k) or {} for k in ("request", "preview", "config"))
     target = str(request.get("as_sample") or request.get("sample") or "sample")
@@ -172,6 +175,13 @@ def blocks(
         elif state in TERMINAL:
             # Results and failures must be readable without opening the activity disclosure.
             result.extend(sections("", unescape(text)))
+    if requester and re.fullmatch(r"[UW][A-Z0-9]+", requester) and state not in TERMINAL:
+        note = (
+            f"Waiting for <@{requester}> to connect AtoMx. I sent them a private sign-in link."
+            if state == "login"
+            else f"Requested by <@{requester}>. Only they can approve or cancel this transfer."
+        )
+        result.append({"type": "context", "elements": [{"type": "mrkdwn", "text": note}]})
     if actions:
         result.append({"type": "actions", "elements": actions})
     return result

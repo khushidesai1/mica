@@ -67,9 +67,7 @@ BROWSE_GUIDE = (
     "the bucket folder name, and run_folder only for a run other than the newest; infer "
     "destinations from project documents, earlier requests "
     "or list_folders. Answer questions about the server from browse_atomx without "
-    "starting a transfer. Only the private approval card starts a copy. In a shared "
-    "channel, using them sends your reply to the requester by DM and the thread gets a "
-    "pointer, so answer as you would in the DM."
+    "starting a transfer. Only the requester's Approve click on the card starts a copy."
 )
 
 
@@ -348,7 +346,7 @@ class Transfers:
         from . import surface
 
         if p.get("undeliverable"):
-            # Slack permanently refused the private card; keep only the redacted notice.
+            # Slack permanently refused the card; keep only the redacted notice.
             p["notice"] = [text, list(buttons)]
             await self.save(p)
             return
@@ -361,19 +359,35 @@ class Transfers:
         if not record:
             raise ValueError("The requesting conversation is unavailable.")
         if not surface.is_email(record):
+            # The card lives in the request's thread, so a project channel follows along.
+            # Only the requester's clicks act on it (transfer_interactions).
+            shared = surface.shared_slack(record)
             url = ""
             if "login" in buttons:
                 url = await self.connections.issue(
                     p["requested_by"], "connection",
                     f"{p['id']}:{p['attempt']}:{p.get('login_version', '')}", p["id"],
                 )
-            blocks = transfer_cards.blocks(p, text, buttons, login_url=url)
+                if shared:
+                    # A sign-in link is a bearer credential: only the requester's DM gets it.
+                    await atomx_delivery.deliver(
+                        self.bridge, p["requested_by"], record, p["id"],
+                        "Connect your AtoMx account to continue your transfer "
+                        "(expires in 15 minutes): " + url,
+                        "connection:" + url.rsplit("#", 1)[-1].split(".")[0],
+                        private_link=True, item="AtoMx sign-in link",
+                    )
+                    url = ""
+            blocks = transfer_cards.blocks(
+                p, text, buttons, login_url=url,
+                requester=str(p.get("slack_user", "")) if shared else "",
+            )
             content = hashlib.sha256(
                 json.dumps([text, blocks], sort_keys=True).encode()
             ).hexdigest()
             await atomx_delivery.deliver(
                 self.bridge, p["requested_by"], record, p["id"], text,
-                "card:" + content, blocks=blocks, replace=True,
+                "card:" + content, blocks=blocks, replace=True, in_conversation=True,
             )
         elif "login" in buttons or "confirm" in buttons:
             purpose = "connection" if "login" in buttons else "approval"
@@ -823,7 +837,7 @@ class Transfers:
         if p["state"] in TERMINAL:
             await self.save(p)
         elif p.get("job_run") and p["state"] in ACTIVE and not p.get("job_terminal"):
-            p["cancelled_by"] = "undeliverable private card"
+            p["cancelled_by"] = "undeliverable transfer card"
             await self.cancel_locked(p)
         else:
             await self.release(p)
@@ -933,7 +947,7 @@ class Transfers:
                 self.settings.long_run_threshold_seconds,
                 self.settings.long_run_update_seconds,
             )
-            # Refresh the existing private transfer card on every five-minute poll.
+            # Refresh the existing transfer card on every five-minute poll.
             # Analysis-worker check-in intervals can be hours and hide an entire copy leg.
             if p["job_kind"] == "pull" or elapsed < self.settings.long_run_threshold_seconds or due:
                 progress = await asyncio.to_thread(
@@ -1165,7 +1179,7 @@ class Transfers:
             "available": True,
             "reason": (
                 "Uses your personal connection and destinations proposed from project context. "
-                "The source and final destinations require private approval before copying."
+                "The requester approves the source and destinations on the card before copying."
             ),
             "connection": await self.connections.status(owner) if owner else {},
             "samples": rows,

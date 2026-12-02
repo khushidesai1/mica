@@ -1,7 +1,7 @@
 """Read-only transfer views for the conversation model: the SFTP tree and request records.
 
 Nothing here starts, approves or changes a transfer. The model uses these results to choose
-exact source folders and to explain what happened; the private approval card remains the
+exact source folders and to explain what happened; the requester's approval card remains the
 only way to copy data.
 """
 
@@ -112,8 +112,8 @@ def private_context(bridge: BatchBridge, record: dict[str, Any], grant: Grant) -
 
 
 def offered(bridge: BatchBridge, record: dict[str, Any], grant: Grant) -> bool:
-    """Private reads need a reply only the requester sees: their own conversation, or a
-    shared Slack thread whose reply then goes to their DM. Never unattended turns."""
+    """Transfer reads are project work: offered in DMs and project channels, never in
+    unattended turns or email that reaches anyone but the requester."""
     if record.get("ambient") or record.get("private_contribution"):
         return False
     return surface.shared_slack(record) or private_context(bridge, record, grant)
@@ -382,10 +382,8 @@ async def run(
         raise ValueError("Transfer browsing is not enabled.")
     if not offered(bridge, record, grant):
         raise ValueError(
-            "Export details and personal transfer history are only shown to the requester."
+            "Transfer details are available in Slack project conversations and private email."
         )
-    if not private_context(bridge, record, grant):
-        surface.mark_personal(record, grant.email)
     service = Transfers(bridge, storage)
     await asyncio.to_thread(service.authorize, grant.project_id, grant.email)
     result = (

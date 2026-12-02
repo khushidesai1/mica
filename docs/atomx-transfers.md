@@ -11,7 +11,8 @@ current request, project documents, conversation history, previous personal tran
 and folder listings to propose the source selection and destinations. You do not need to repeat
 paths or save a guide before receiving the preview. Current corrections take precedence; Mica
 asks only when the available context cannot resolve the intended sample or layout. Recent
-personal transfer requests are available across threads in the requester's private conversation;
+personal transfer requests are available across threads in the requester's DM and in project
+channels;
 they are suggestions, not approval or evidence that a previous transfer completed.
 
 You may supply an export folder, destination alias, and raw-data parent base such as
@@ -47,12 +48,9 @@ as `Columbia_TMA_38_3`), and to explain a failed or expired request from its rec
 
 Both tools are read-only and return to the model; neither starts, approves or changes a
 transfer. The approval card is still the only way to copy data. They are offered in a direct
-message, a private email thread and a shared Slack channel, never in an unattended ambient turn,
-a private pull-request thread or an email with other recipients. In a shared channel, the first
-read makes that request's replies personal: the answer goes to the requester's DM, and the
-thread gets only a pointer, with no streaming or narration after the read. The thread history
-and project memory keep the pointer, so a later turn in the thread reads again if it needs the
-details. One listing is bounded to 60 folder listings, 600 folder
+message, a private email thread and a project channel, never in an unattended ambient turn,
+a private pull-request thread or an email with other recipients. In a project channel the
+answers are posted in the thread like any other project work. One listing is bounded to 60 folder listings, 600 folder
 rows and 40 seconds, and marks anything it did not list. Folder and file names are treated as
 untrusted data. The model's guidance is the packaged `atomx-transfer` playbook
 (`src/mica/agents/analysis/skills/atomx-transfer/SKILL.md`), handed over with the first
@@ -88,8 +86,8 @@ and refuses conflicting or extra data. Only after verification does it replace t
 the previously read generation, retaining that full record under `previous_completion` with
 its generation. Newly written text markers refer to the new run; moved markers' `run_id` can
 be matched to the retained history. Historical request status is not current bucket status.
-Connection links and transfer notices go only to the requesting user, including email threads
-with multiple recipients. Separate durable outbox stages leave the normal email reply intact.
+Connection links, and transfer notices sent by email, go only to the requesting user, including
+email threads with multiple recipients. Separate durable outbox stages leave the normal email reply intact.
 In an existing Slack DM, the transfer takes over its request's activity message. File checks,
 queued/running progress and the final result use the same compact status dropdown as Mica's
 other activity. The approval card replaces that status while awaiting a decision; later updates
@@ -102,10 +100,12 @@ and final source/destination verification have their own labels. Worker artifact
 most once a minute and immediately on phase changes; they do not claim transfer completion
 until the completion markers are written. Older workers explicitly show that download progress
 is unavailable, rather than labeling zero verified GCS bytes as zero transferred bytes.
-A new top-level request starts a thread under that message. Requests from a shared channel use
-one separate private message, never publish export details to that channel, and bind approval
-to the requester and the privately delivered card. If a login is needed, **Connect AtoMx** opens
-the secure credential form; passwords still never enter Slack.
+A new top-level request starts a thread under that message. A request from a project channel
+keeps its card in the channel thread, so labmates can follow it. The card names the requester,
+and only their clicks approve or cancel. Anyone else who clicks is told, privately, who can act.
+If a login is needed in a DM, **Connect AtoMx** opens the secure credential form. In a channel,
+the sign-in link goes only to the requester's DM, and the card says it was sent. Passwords
+never enter Slack.
 
 Each approval button binds the displayed source plan, destinations, connection revision, attempt
 and expiry. The signed Slack action must match the original private message, workspace and
@@ -243,13 +243,12 @@ provider connectivity or effective write access to an arbitrary project bucket.
 
 Private Slack links reuse the requester's existing one-to-one DM. Connecting from that DM requires
 Mica's existing posting permission; it does not require permission to open another DM. Requests from
-shared conversations send links and transfer cards through a separate one-to-one DM. Mica posts to
-the requester's user ID with `chat:write`, which needs no `im:write`, and keeps the DM ID that Slack
-returns for card updates and button checks. If Slack permanently refuses that delivery, Mica says
-which item it held back (a transfer update, connection link or reply) and that nothing else
-changed; it never asks a user with a working login to reconnect. A transfer whose card can't be
-delivered ends as failed instead of retrying forever. `connect atomx`, `atomx login status`,
-`replace atomx login` and `forget atomx login` work from shared channels the same way: links and
-status go to the requester's DM. GitHub connections stay DM-only.
+project channels send sign-in links through a separate one-to-one DM: Mica posts to the requester's
+user ID with `chat:write`, which needs no `im:write`. If Slack permanently refuses a delivery, Mica
+says which item it held back (a transfer update or a sign-in link) and that nothing else changed.
+It never asks a user with a working login to reconnect. A transfer whose card can't be delivered
+ends as failed instead of retrying forever. `connect atomx`, `atomx login status`,
+`replace atomx login` and `forget atomx login` work from project channels too. Links go to the
+requester's DM; status replies are posted in the thread. GitHub connections stay DM-only.
 A delivery delayed past the link lifetime receives a fresh, unused link; the expired bearer stays
 invalid. Already-consumed links are never revived or silently reissued by the same request.
