@@ -170,7 +170,9 @@ def record_exchange(
 
 async def finish(bridge: BatchBridge, event_id: str, record: dict[str, Any], reply: str) -> bool:
     await bridge.notify(event_id, record, "complete", reply)
-    if record.get("notice_text") != reply:
+    # A personal reply went to the requester's DM; the shared thread shows its pointer.
+    shown = record.get("terminal_reply", reply) if surface.personal(record) else reply
+    if record.get("notice_text") != shown:
         raise RuntimeError("Slack reply delivery failed; retry the saved response")
     record["status"] = "complete"
     return True
@@ -245,6 +247,10 @@ async def dispatch_command(
         if not grant.email:
             return await finish(bridge, event_id, record, access.deny_text(grant))
         command_intent.private_reply(record, grant)
+        if not commands.spec(cmd.name).handoff:
+            # Status replies carry account data. Handoffs send their link privately and
+            # reply only that they did, which the shared thread may see.
+            surface.mark_personal(record, grant.email)
         from . import connection_providers
 
         connection_reply = await connection_providers.command(
@@ -336,13 +342,6 @@ async def dispatch_command(
     if commands.spec(cmd.name).transfer:
         if not grant.allowed:
             return await finish(bridge, event_id, record, access.deny_text(grant))
-        if cmd.name == "atomx login status" and not grant.private:
-            return await finish(
-                bridge,
-                event_id,
-                record,
-                "Ask about your connection in a private conversation with Mica.",
-            )
         reply = await Transfers(bridge, storage).command(cmd, grant, record, event_id)
         return await finish(bridge, event_id, record, reply)
     if cmd.name != "init":

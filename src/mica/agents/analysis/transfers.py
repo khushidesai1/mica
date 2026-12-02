@@ -59,7 +59,7 @@ FAILURE_CLASSES = frozenset({
     "ValueError", "RuntimeError", "UnknownError",
 })
 BROWSE_GUIDE = (
-    "When transfer_status and browse_atomx are offered (private conversations), call them "
+    "When transfer_status and browse_atomx are offered, call them "
     "before proposing or explaining a transfer: transfer_status for existing requests, "
     "failures and approval deadlines, browse_atomx for what is on the server. The first "
     "result includes the transfer playbook. Pass "
@@ -68,7 +68,8 @@ BROWSE_GUIDE = (
     "destinations from project documents, earlier requests "
     "or list_folders. Answer questions about the server from browse_atomx without "
     "starting a transfer. Only the private approval card starts a copy. In a shared "
-    "channel the read tools are unavailable and propose_transfer finds the sample itself."
+    "channel, using them sends your reply to the requester by DM and the thread gets a "
+    "pointer, so answer as you would in the DM."
 )
 
 
@@ -307,6 +308,7 @@ class Transfers:
             "Manage your private AtoMx connection (expires in 15 minutes): " + url,
             "connection:" + url.rsplit("#", 1)[-1].split(".")[0],
             private_link=True,
+            item="AtoMx connection link",
         )
         record["reply_handoff"] = "transfer"
         return (
@@ -389,6 +391,7 @@ class Transfers:
                 text + "\n\nOpen your private form (expires in 15 minutes): " + url,
                 purpose + ":" + url.rsplit("#", 1)[-1].split(".")[0],
                 private_link=True,
+                item="AtoMx sign-in link" if purpose == "connection" else "transfer approval link",
             )
         elif not (surface.is_email(record) and progress):
             await atomx_delivery.deliver(

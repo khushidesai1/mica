@@ -111,6 +111,14 @@ def private_context(bridge: BatchBridge, record: dict[str, Any], grant: Grant) -
     return private
 
 
+def offered(bridge: BatchBridge, record: dict[str, Any], grant: Grant) -> bool:
+    """Private reads need a reply only the requester sees: their own conversation, or a
+    shared Slack thread whose reply then goes to their DM. Never unattended turns."""
+    if record.get("ambient") or record.get("private_contribution"):
+        return False
+    return surface.shared_slack(record) or private_context(bridge, record, grant)
+
+
 def enabled(settings: Settings) -> bool:
     return bool(settings.transfers_enabled and settings.transfer_browse)
 
@@ -372,11 +380,12 @@ async def run(
 
     if not enabled(bridge.settings):
         raise ValueError("Transfer browsing is not enabled.")
-    if not private_context(bridge, record, grant):
+    if not offered(bridge, record, grant):
         raise ValueError(
-            "Export details and personal transfer history are only shown in a private "
-            "conversation with Mica."
+            "Export details and personal transfer history are only shown to the requester."
         )
+    if not private_context(bridge, record, grant):
+        surface.mark_personal(record, grant.email)
     service = Transfers(bridge, storage)
     await asyncio.to_thread(service.authorize, grant.project_id, grant.email)
     result = (

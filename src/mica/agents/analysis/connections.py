@@ -246,8 +246,16 @@ async def deliver_private(
     failure_cause: Any = "connection_delivery_failed",
     blocks: list[dict[str, Any]] | None = None,
     replace: bool = False,
+    item: str = "",
 ) -> None:
+    """Send `text` to the verified requester alone: their DM or a sender-only email.
+
+    `item` names what is being delivered ("transfer update", "AtoMx connection link") so a
+    refusal says what was held back instead of implying a lost login.
+    """
     from . import access, command_intent, email_delivery, surface
+
+    item = item or f"private {label} message"
 
     stage = namespace + "-" + hashlib.sha256(operation.encode()).hexdigest()[:24]
     receipt = f"{namespace}-delivery:{event_id}:{stage}"
@@ -317,8 +325,8 @@ async def deliver_private(
         # Permanent refusals must finish the request instead of retrying for an hour.
         if isinstance(exc, PermissionError):
             raise ValueError(
-                "I couldn't verify a private recipient. Please message Mica directly "
-                f"to connect your {label} account."
+                f"I couldn't confirm you as the only recipient of this {item}, so I didn't "
+                "send it. Nothing else changed."
             ) from None
         if isinstance(exc, SlackApiError) and exc.response.get("error") in {
             "missing_scope",
@@ -337,9 +345,40 @@ async def deliver_private(
             "user_disabled",
         }:
             raise ValueError(
-                f"Slack wouldn't let me deliver your private {label} link. Please message Mica "
-                f"in a one-to-one DM and ask to connect {label}. If you're already in that DM, "
-                "the operator needs to check Mica's Slack access."
+                f"Slack wouldn't let me send you this {item} by direct message, so I stopped. "
+                "Nothing else changed. The operator needs to check Mica's Slack access."
             ) from None
         # No provider exceptions or link text in request error logs.
         raise RuntimeError(f"Private {label} delivery needs retry.") from None
+
+
+POINTER = "I sent you the details privately in our DM."
+
+
+async def deliver_personal_reply(
+    bridge: BatchBridge, event_id: str, record: dict[str, Any], phase: str, text: str
+) -> str:
+    """Send a personal reply from a shared Slack conversation to the requester's DM.
+
+    Returns what the shared conversation shows instead: a pointer, or why the private copy
+    could not be sent. Neither contains the reply.
+    """
+    from slack_sdk.web.async_client import AsyncWebClient
+
+    event = record["payload"]["event"]
+    where = f"<#{event['channel']}>" if re.fullmatch(r"[CG][A-Z0-9]+", event["channel"]) else ""
+    private = (f"Private reply to your request in {where}:\n\n" if where else "") + (
+        "🚩 " + text if phase in {"failed", "cancelled"} else text
+    )
+    try:
+        await deliver_private(
+            bridge, str(record["personal_reply"]), record, event_id, private,
+            f"reply:{phase}:{digest(text)}", namespace="reply", label="Mica",
+            client_factory=AsyncWebClient, failure_cause="slack_delivery_failed",
+            item="reply",
+        )
+    except ValueError as exc:
+        return str(exc)
+    except Exception:
+        return "I couldn't send your private reply just now. Please ask me again in a moment."
+    return POINTER

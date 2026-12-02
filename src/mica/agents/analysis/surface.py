@@ -20,6 +20,24 @@ def is_email(record: dict[str, Any]) -> bool:
     return record.get("surface") == "email"
 
 
+def shared_slack(record: dict[str, Any]) -> bool:
+    """A Slack conversation other people can read: anything but the requester's own DM."""
+    return not is_email(record) and record["payload"]["event"].get("channel_type") != "im"
+
+
+def mark_personal(record: dict[str, Any], email: str) -> None:
+    """This request's replies carry the requester's own data.
+
+    In a shared Slack conversation they go to the requester's DM and the thread gets a
+    pointer (`batch.notify`); answer streaming and narration stop for the rest of the turn.
+    """
+    record["personal_reply"] = email
+
+
+def personal(record: dict[str, Any]) -> bool:
+    return bool(record.get("personal_reply")) and shared_slack(record)
+
+
 def email_keys(payload: dict[str, Any], principal: str) -> tuple[str, str]:
     meta = payload.get("_email", {})
     event = payload.get("event", {})

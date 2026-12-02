@@ -413,6 +413,13 @@ does not publish any DM content. Invite the bot, explicitly `publish <project> #
 the owner's DM, then ask there to make it the channel's default project and confirm the card. Other people need
 explicit project sharing to invoke it; channel viewers can read replies posted there.
 
+Replies that carry the requester's own data are personal. In a shared channel, Mica sends them
+to the requester's DM with `chat:write` to their user ID (no `im:write` needed) and posts a short
+pointer in the thread. The thread history and project memory keep only that pointer. Today this
+covers AtoMx connection status and any request that used the AtoMx read tools; a new personal tool
+or connection marks its request with `surface.mark_personal` and needs no surface code. Sign-in
+and connection links always go privately.
+
 The optional default `AGENT_ACCESS_MODE=channel` admits members of **any enabled access channel** in the
 bot's workspace, including when they use the bot in DMs. Enabled channels are stored atomically
 in `projects/_access/channels.json`. The lab list below also admits its members in channel mode;

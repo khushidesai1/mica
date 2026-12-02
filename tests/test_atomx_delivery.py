@@ -103,11 +103,13 @@ async def test_private_dm_refusal_is_terminal_and_never_leaks_link_to_channel(
 ):
     private_record["payload"]["event"].update(channel="CPROJECT", channel_type="channel")
     bridge.test_slack.chat_postMessage.side_effect = refusal("cannot_dm_bot")
-    with pytest.raises(ValueError, match="one-to-one DM") as error:
+    with pytest.raises(ValueError, match="this transfer update by direct message") as error:
         await atomx_delivery.deliver(
             bridge, A, private_record, "event", "private-link", "connection"
         )
     assert "private-link" not in str(error.value)
+    # A refused status card is not a lost login: never ask the user to reconnect.
+    assert "connect" not in str(error.value)
     assert bridge.test_slack.chat_postMessage.call_args.kwargs["channel"] == "U1"
     assert (
         next(iter(bridge.repository.failures.values())).observation.cause == "atomx_delivery_failed"
@@ -125,7 +127,7 @@ async def test_transient_slack_error_remains_retryable_without_logging_link(brid
 
 
 async def test_unverified_owner_never_receives_link(bridge, private_record):
-    with pytest.raises(ValueError, match="verify a private recipient"):
+    with pytest.raises(ValueError, match="only recipient of this transfer update"):
         await atomx_delivery.deliver(
             bridge,
             "someone-else@example.com",

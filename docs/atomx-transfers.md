@@ -37,7 +37,7 @@ search saw. If several match, it lists them and asks you to name one, for exampl
 
 ## Asking what is on AtoMx and what happened
 
-In a private conversation, Mica can look before it proposes. `browse_atomx` lists folders on
+Mica can look before it proposes. `browse_atomx` lists folders on
 the SFTP server with your saved login: names, sizes and dates only, never file contents.
 `transfer_status` reads your own requests in the project: state, progress, approval deadline,
 the failed step, the destination's current marker state and the last message Mica sent you.
@@ -46,9 +46,13 @@ a transfer, to pick the slide folder when its name differs from the sample name 
 as `Columbia_TMA_38_3`), and to explain a failed or expired request from its record.
 
 Both tools are read-only and return to the model; neither starts, approves or changes a
-transfer. The approval card is still the only way to copy data. They are offered only in a
-direct message or a private email thread, never in a shared channel, an unattended ambient
-turn or a private pull-request thread. One listing is bounded to 60 folder listings, 600 folder
+transfer. The approval card is still the only way to copy data. They are offered in a direct
+message, a private email thread and a shared Slack channel, never in an unattended ambient turn,
+a private pull-request thread or an email with other recipients. In a shared channel, the first
+read makes that request's replies personal: the answer goes to the requester's DM, and the
+thread gets only a pointer, with no streaming or narration after the read. The thread history
+and project memory keep the pointer, so a later turn in the thread reads again if it needs the
+details. One listing is bounded to 60 folder listings, 600 folder
 rows and 40 seconds, and marks anything it did not list. Folder and file names are treated as
 untrusted data. The model's guidance is the packaged `atomx-transfer` playbook
 (`src/mica/agents/analysis/skills/atomx-transfer/SKILL.md`), handed over with the first
@@ -241,8 +245,11 @@ Private Slack links reuse the requester's existing one-to-one DM. Connecting fro
 Mica's existing posting permission; it does not require permission to open another DM. Requests from
 shared conversations send links and transfer cards through a separate one-to-one DM. Mica posts to
 the requester's user ID with `chat:write`, which needs no `im:write`, and keeps the DM ID that Slack
-returns for card updates and button checks. If Slack permanently refuses that delivery, Mica gives a
-safe instruction to continue in its DM. A transfer whose card can't be delivered ends as failed
-instead of retrying forever.
+returns for card updates and button checks. If Slack permanently refuses that delivery, Mica says
+which item it held back (a transfer update, connection link or reply) and that nothing else
+changed; it never asks a user with a working login to reconnect. A transfer whose card can't be
+delivered ends as failed instead of retrying forever. `connect atomx`, `atomx login status`,
+`replace atomx login` and `forget atomx login` work from shared channels the same way: links and
+status go to the requester's DM. GitHub connections stay DM-only.
 A delivery delayed past the link lifetime receives a fresh, unused link; the expired bearer stays
 invalid. Already-consumed links are never revived or silently reissued by the same request.

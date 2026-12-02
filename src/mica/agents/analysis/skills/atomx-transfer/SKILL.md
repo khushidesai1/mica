@@ -21,8 +21,8 @@ connections are managed through the private connection form.
   its `approve_by` deadline.
 - `task_queue`: several samples, or work that depends on a transfer.
 
-The read tools work only in a private conversation. In a shared channel, say so and offer to
-continue in a direct message; `propose_transfer` still works there and finds the sample itself.
+The read tools work in shared channels too. There, your reply goes to the requester by DM and
+the thread gets a pointer, so write it as you would in the DM. Cards are always private.
 
 ## Server layout
 

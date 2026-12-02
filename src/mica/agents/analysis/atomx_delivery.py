@@ -109,11 +109,12 @@ async def deliver(
     bridge: BatchBridge, owner: str, record: dict[str, Any], event_id: str,
     text: str, operation: str, *, private_link: bool = False,
     blocks: list[dict[str, Any]] | None = None, replace: bool = False,
+    item: str = "transfer update",
 ) -> None:
     from .connections import deliver_private
 
     await deliver_private(
         bridge, owner, record, event_id, text, operation, namespace="atomx", label="AtoMx",
         client_factory=AsyncWebClient, replace_handler=replace_message,
-        failure_cause="atomx_delivery_failed", blocks=blocks, replace=replace,
+        failure_cause="atomx_delivery_failed", blocks=blocks, replace=replace, item=item,
     )
