@@ -18,7 +18,9 @@ async def enqueue(app: Settings, task_id: str, path: str, delay: int = 0) -> Non
     if path.startswith("/api/v1/internal/slack-analysis/process/"):
         deadline = "900s"
     elif path.startswith("/api/v1/internal/slack-analysis/memory/"):
-        deadline = "300s"
+        deadline = "540s"
+    elif path.startswith("/api/v1/internal/slack-analysis/memory-compact/"):
+        deadline = "330s"
     task: dict[str, Any] = {
         "name": f"{parent}/tasks/{task_id}",
         "dispatchDeadline": deadline,

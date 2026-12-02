@@ -286,10 +286,12 @@ async def test_full_entry_is_not_deferred_by_index_pressure_and_fits_in_one_call
     base = snapshot(files | {"open.md": "o" * 14500})
     context, _ = compact.working_set(base, settings)
     assert list(context["files"]) == ["open.md"]
-    mock_model(monkeypatch, [reply("o" * 17000, 1), reply("Pending work.\n", 2)], requests)
+    assert context["headroom"] == {"open.md": {"bytes": 14500, "target_bytes": 13926}}
+    replies = [reply("o" * 17000, 1), reply("o" * 14000, 2), reply("Pending work.\n", 3)]
+    mock_model(monkeypatch, replies, requests)
     changes = await compact.compact("k", "m", context, snapshot=base, settings=settings)
-    feedback = json.loads(requests[1]["messages"][-1]["content"][0]["content"])
-    assert feedback["error"] == "file_limit" and feedback["files"]["open.md"]["bytes_to_remove"]
+    feedback = [json.loads(r["messages"][-1]["content"][0]["content"]) for r in requests[1:]]
+    assert [f["error"] for f in feedback] == ["file_limit", "headroom_needed"]
     assert changes == {"open.md": "Pending work.\n"}
 
 
@@ -426,6 +428,10 @@ def test_demotion_rejects_core_required_archived_and_missing_entries():
             compact.validate(base, {path: None}, settings, set(),
                              required_paths=frozenset({"recipes/active.md"}))
     compact.validate(base, {"data/fact.md": None}, settings, set())
+    compact.validate(base, {"results/split-out.md": NOTE}, settings, set())
+    for path in ("data/fact.md", "notes.md", "recipes/new.md"):
+        with pytest.raises(ValueError, match="outside_working_set"):
+            compact.validate(base, {path: NOTE}, settings, set())
 
 
 async def test_repeated_index_pressure_obeys_cooldown_and_hourly_budget(chat, monkeypatch):

@@ -201,7 +201,7 @@ async def edit(
                 if snapshot else context.get("files", {})
             ),
             remaining_chars=budget - memory_reads.chars(context.get("files", {})),
-            timeout=240, allow_reads=context.get("success") is not False, review=review,
+            timeout=420, allow_reads=context.get("success") is not False, review=review,
         )
     except memory_reads.ModelError as exc:
         if str(exc) == "final_rejected":
@@ -381,14 +381,15 @@ async def enqueue(bridge: BatchBridge, event_id: str, record: dict[str, Any]) ->
 
 async def process(bridge: BatchBridge, event_id: str, storage: Storage) -> None:
     mutex = f"claude-memory:{event_id}"
-    claim = await bridge.repository.begin_event(mutex, lease_seconds=330)
+    # Model 420s < process 510s < dispatch 540s < lease 570s: room for one size repair round.
+    claim = await bridge.repository.begin_event(mutex, lease_seconds=570)
     if claim.status != "claimed":
         raise RuntimeError("Memory editor busy; retry")
     outcome = "failed:CancelledError"
     stage, reason = "read", "none"
     record: dict[str, Any] | None = None
     try:
-        async with asyncio.timeout(270):
+        async with asyncio.timeout(510):
             record = await bridge.repository.get_connector_state(f"claude-event:{event_id}")
             from . import contribution_privacy
 
