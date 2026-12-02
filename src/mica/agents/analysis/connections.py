@@ -276,10 +276,10 @@ async def deliver_private(
                 and re.fullmatch(r"D[A-Z0-9]+", channel)
             )
             if not in_request_dm:
-                # Shared channels must never receive credentials or approval links.
-                opened = await client.conversations_open(users=event["user"])
-                channel = str(opened["channel"]["id"])
-                if not re.fullmatch(r"D[A-Z0-9]+", channel):
+                # Shared channels must never receive credentials or approval links. chat:write
+                # to the user ID posts in the app DM; conversations.open would need im:write.
+                channel = str(event.get("user", ""))
+                if not re.fullmatch(r"[UW][A-Z0-9]+", channel):
                     raise PermissionError("A one-to-one private conversation is required.")
             thread = (event.get("thread_ts") or event["ts"]) if in_request_dm else None
             if replace:
@@ -295,7 +295,7 @@ async def deliver_private(
                     adopt=bool(in_request_dm),
                 )
             else:
-                await client.chat_postMessage(
+                sent = await client.chat_postMessage(
                     channel=channel,
                     thread_ts=thread,
                     text=text,
@@ -303,6 +303,10 @@ async def deliver_private(
                     unfurl_links=False,
                     unfurl_media=False,
                 )
+                if not in_request_dm and not re.fullmatch(
+                    r"D[A-Z0-9]+", str(sent.get("channel", ""))
+                ):
+                    raise PermissionError("A one-to-one private conversation is required.")
         await bridge.repository.complete_event(receipt, claim.token)
     except Exception as exc:
         if not surface.is_email(record) and not isinstance(exc, PermissionError):

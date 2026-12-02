@@ -83,28 +83,32 @@ async def test_transfer_notices_stay_in_request_dm_thread(
     bridge.test_slack.conversations_open.assert_not_awaited()
 
 
-async def test_shared_conversation_uses_separate_dm(bridge, private_record, monkeypatch):
+async def test_shared_conversation_uses_separate_dm_without_im_write(
+    bridge, private_record, monkeypatch
+):
     monkeypatch.setattr(access, "resolve", lambda *args: SimpleNamespace(email=A, private=False))
     private_record["payload"]["event"].update(
         channel="CPROJECT", channel_type="channel", thread_ts="1.0"
     )
-    bridge.test_slack.conversations_open.return_value = {"channel": {"id": "DPRIVATE"}}
+    bridge.test_slack.conversations_open.side_effect = refusal()  # im:write is not installed
+    bridge.test_slack.chat_postMessage.return_value = {"channel": "DPRIVATE", "ts": "3.0"}
     await atomx_delivery.deliver(bridge, A, private_record, "event", "private-link", "connection")
-    assert bridge.test_slack.chat_postMessage.call_args.kwargs["channel"] == "DPRIVATE"
+    bridge.test_slack.conversations_open.assert_not_awaited()
+    assert bridge.test_slack.chat_postMessage.call_args.kwargs["channel"] == "U1"
     assert bridge.test_slack.chat_postMessage.call_args.kwargs["thread_ts"] is None
 
 
-async def test_missing_open_scope_is_terminal_and_never_leaks_link_to_channel(
+async def test_private_dm_refusal_is_terminal_and_never_leaks_link_to_channel(
     bridge, private_record
 ):
     private_record["payload"]["event"].update(channel="CPROJECT", channel_type="channel")
-    bridge.test_slack.conversations_open.side_effect = refusal()
+    bridge.test_slack.chat_postMessage.side_effect = refusal("cannot_dm_bot")
     with pytest.raises(ValueError, match="one-to-one DM") as error:
         await atomx_delivery.deliver(
             bridge, A, private_record, "event", "private-link", "connection"
         )
     assert "private-link" not in str(error.value)
-    bridge.test_slack.chat_postMessage.assert_not_awaited()
+    assert bridge.test_slack.chat_postMessage.call_args.kwargs["channel"] == "U1"
     assert (
         next(iter(bridge.repository.failures.values())).observation.cause == "atomx_delivery_failed"
     )
@@ -134,14 +138,58 @@ async def test_unverified_owner_never_receives_link(bridge, private_record):
     bridge.test_slack.conversations_open.assert_not_awaited()
 
 
-async def test_open_response_cannot_redirect_private_link_to_shared_channel(bridge, private_record):
+async def test_non_dm_post_response_is_rejected(bridge, private_record):
     private_record["payload"]["event"].update(channel="CPROJECT", channel_type="channel")
-    bridge.test_slack.conversations_open.return_value = {"channel": {"id": "CPROJECT"}}
+    bridge.test_slack.chat_postMessage.return_value = {"channel": "CPROJECT", "ts": "3.0"}
     with pytest.raises(ValueError):
         await atomx_delivery.deliver(
             bridge, A, private_record, "event", "private-link", "connection"
         )
-    bridge.test_slack.chat_postMessage.assert_not_awaited()
+    assert bridge.test_slack.chat_postMessage.call_args.kwargs["channel"] == "U1"
+
+
+async def test_shared_request_card_moves_to_returned_dm_for_updates(
+    bridge, private_record, monkeypatch
+):
+    bridge.app.signed_link_secret = KEY
+    monkeypatch.setattr(access, "resolve", lambda *args: SimpleNamespace(email=A, private=False))
+    private_record["payload"]["event"].update(
+        channel="CPROJECT", channel_type="channel", thread_ts="1.0"
+    )
+    await bridge.repository.set_connector_state("claude-event:event", private_record)
+    bridge.test_slack.conversations_open.side_effect = refusal()
+    bridge.test_slack.chat_postMessage.return_value = {"channel": "DPRIVATE", "ts": "3.0"}
+    pending = {"id": "event", "state": "prepare", "requested_by": A, "attempt": 0}
+    sender = transfers.Transfers(bridge, bridge.store)
+    await sender.notify(pending, "Preparing your transfer details…", ("cancel",))
+    await sender.notify(pending, "Checking AtoMx…", ("cancel",))
+    bridge.test_slack.conversations_open.assert_not_awaited()
+    bridge.test_slack.chat_postMessage.assert_awaited_once()
+    assert bridge.test_slack.chat_postMessage.call_args.kwargs["channel"] == "U1"
+    assert bridge.test_slack.chat_update.call_args.kwargs["channel"] == "DPRIVATE"
+    saved = await bridge.repository.get_connector_state(atomx_delivery.message_key("event"))
+    assert saved["channel"] == "DPRIVATE" and saved["ts"] == "3.0" and saved["recipient"] == "U1"
+
+
+async def test_permanent_refusal_on_replay_fails_transfer_instead_of_looping(
+    bridge, private_record, monkeypatch
+):
+    monkeypatch.setattr(access, "resolve", lambda *args: SimpleNamespace(email=A, private=False))
+    private_record["payload"]["event"].update(channel="CPROJECT", channel_type="channel")
+    await bridge.repository.set_connector_state("claude-event:event", private_record)
+    bridge.test_slack.chat_postMessage.side_effect = refusal("cannot_dm_bot")
+    pending = {
+        "id": "event", "project": "lab", "state": "prepare", "tick": 0, "requested_by": A,
+        "attempt": 0, "delivery": ["Preparing your transfer details…", ["cancel"]],
+    }
+    await bridge.repository.set_connector_state("transfer-pending:event", pending)
+    sender = transfers.Transfers(bridge, bridge.store)
+    monkeypatch.setattr(sender, "schedule", lambda *a, **k: None)
+    assert await sender.process("event", 0) == "failed"
+    saved = await bridge.repository.get_connector_state("transfer-pending:event")
+    assert saved["undeliverable"] and "delivery" not in saved
+    assert await sender.process("event", 1) == "failed"  # no repeated Slack attempt or raise
+    bridge.test_slack.chat_postMessage.assert_awaited_once()
 
 
 async def test_account_connection_completes_instead_of_leaving_on_it(bridge):

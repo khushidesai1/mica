@@ -345,6 +345,11 @@ class Transfers:
     ) -> None:
         from . import surface
 
+        if p.get("undeliverable"):
+            # Slack permanently refused the private card; keep only the redacted notice.
+            p["notice"] = [text, list(buttons)]
+            await self.save(p)
+            return
         if progress is None:
             progress = p["state"] not in TERMINAL and not {"login", "confirm"}.intersection(buttons)
         p["delivery"] = [text, list(buttons)]
@@ -778,10 +783,16 @@ class Transfers:
         async with self.locked(p["project"]):
             p = await self.pending(pid)
             if p.get("delivery"):
-                await self.notify(
-                    p, p["delivery"][0], tuple(p["delivery"][1]),
-                    progress=p.get("delivery_progress"),
-                )
+                try:
+                    await self.notify(
+                        p, p["delivery"][0], tuple(p["delivery"][1]),
+                        progress=p.get("delivery_progress"),
+                    )
+                except ValueError:
+                    # A permanent refusal never succeeds on retry, and nobody can approve,
+                    # follow or cancel the transfer privately. Stop it instead of looping.
+                    await self.undeliverable(p)
+                    return str(p["state"])
             if p["state"] in TERMINAL:
                 return str(p["state"])
             if tick != p["tick"]:
@@ -801,6 +812,19 @@ class Transfers:
                 await self.report_failure(p, "atomx_control_failed", unit=str(tick))
                 raise
             return str(p["state"])
+
+    async def undeliverable(self, p: dict[str, Any]) -> None:
+        p.pop("delivery", None)
+        p.pop("delivery_progress", None)
+        p["undeliverable"] = True
+        if p["state"] in TERMINAL:
+            await self.save(p)
+        elif p.get("job_run") and p["state"] in ACTIVE and not p.get("job_terminal"):
+            p["cancelled_by"] = "undeliverable private card"
+            await self.cancel_locked(p)
+        else:
+            await self.release(p)
+            await self.transition(p, "failed")
 
     async def advance(self, p: dict[str, Any]) -> None:
         if p["state"] in {"inventory", "running", "cancelling"}:

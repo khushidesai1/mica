@@ -239,7 +239,10 @@ provider connectivity or effective write access to an arbitrary project bucket.
 
 Private Slack links reuse the requester's existing one-to-one DM. Connecting from that DM requires
 Mica's existing posting permission; it does not require permission to open another DM. Requests from
-shared conversations can only send a link through a separate one-to-one DM. If Slack permanently
-refuses that delivery, Mica gives a safe instruction to continue in its DM instead of retrying forever.
+shared conversations send links and transfer cards through a separate one-to-one DM. Mica posts to
+the requester's user ID with `chat:write`, which needs no `im:write`, and keeps the DM ID that Slack
+returns for card updates and button checks. If Slack permanently refuses that delivery, Mica gives a
+safe instruction to continue in its DM. A transfer whose card can't be delivered ends as failed
+instead of retrying forever.
 A delivery delayed past the link lifetime receives a fresh, unused link; the expired bearer stays
 invalid. Already-consumed links are never revived or silently reissued by the same request.
