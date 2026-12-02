@@ -20,6 +20,11 @@ def is_email(record: dict[str, Any]) -> bool:
     return record.get("surface") == "email"
 
 
+def shared_slack(record: dict[str, Any]) -> bool:
+    """A Slack conversation other people can read: anything but the requester's own DM."""
+    return not is_email(record) and record["payload"]["event"].get("channel_type") != "im"
+
+
 def email_keys(payload: dict[str, Any], principal: str) -> tuple[str, str]:
     meta = payload.get("_email", {})
     event = payload.get("event", {})

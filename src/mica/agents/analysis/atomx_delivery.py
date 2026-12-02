@@ -1,4 +1,4 @@
-"""Private application-owned connection links; never returned to the language model."""
+"""Transfer cards in the request's thread and private connection links; never model output."""
 
 from __future__ import annotations
 
@@ -48,8 +48,13 @@ async def replace_message(
                 **({"recipient": recipient} if recipient else {}),
             }
             await bridge.repository.set_connector_state(key, saved)
-        if saved.get("recipient", saved["channel"]) != channel or saved["thread"] != thread:
-            raise PermissionError("The private transfer conversation changed.")
+        # Cards that an earlier release delivered to the requester's DM stay there; only a
+        # card's first post chooses its conversation.
+        moved_to_dm = bool(saved.get("recipient")) and not recipient
+        if not moved_to_dm and (
+            saved.get("recipient", saved["channel"]) != channel or saved["thread"] != thread
+        ):
+            raise PermissionError("The transfer conversation changed.")
         if saved.get("content") == content:
             return
         # Until Slack returns the DM ID, an ambiguous first post cannot be looked up; the
@@ -84,7 +89,7 @@ async def replace_message(
             await bridge.repository.set_connector_state(key, saved)
             try:
                 result = await transport.post(
-                    channel=saved["channel"], thread_ts=thread, text=text, blocks=blocks,
+                    channel=saved["channel"], thread_ts=saved["thread"], text=text, blocks=blocks,
                     client_msg_id=identifier, unfurl_links=False, unfurl_media=False,
                 )
             except SlackApiError:
@@ -109,11 +114,13 @@ async def deliver(
     bridge: BatchBridge, owner: str, record: dict[str, Any], event_id: str,
     text: str, operation: str, *, private_link: bool = False,
     blocks: list[dict[str, Any]] | None = None, replace: bool = False,
+    item: str = "transfer update", in_conversation: bool = False,
 ) -> None:
     from .connections import deliver_private
 
     await deliver_private(
         bridge, owner, record, event_id, text, operation, namespace="atomx", label="AtoMx",
         client_factory=AsyncWebClient, replace_handler=replace_message,
-        failure_cause="atomx_delivery_failed", blocks=blocks, replace=replace,
+        failure_cause="atomx_delivery_failed", blocks=blocks, replace=replace, item=item,
+        in_conversation=in_conversation,
     )

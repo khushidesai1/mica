@@ -52,13 +52,13 @@ COMMANDS: dict[str, Spec] = {
         exact_approval=True,
         dm_only=True,
     ),
+    # AtoMx connection commands work in channels: links and status go to the requester's DM.
     "atomx login status": Spec(
         sender_reply=True,
         natural=True,
         connection="atomx",
         transfer=True,
         arguments="none",
-        dm_only=True,
     ),
     "connect github": Spec(sender_reply=True, natural=True, connection="github",
         arguments="none", dm_only=True, handoff=True),
@@ -70,8 +70,7 @@ COMMANDS: dict[str, Spec] = {
     "cancel": Spec(natural=True, arguments="none", handoff=True),
     "cancel transfer": Spec(transfer=True, natural=True, handoff=True),
     "connect atomx": Spec(
-        sender_reply=True, natural=True, connection="atomx", arguments="none", dm_only=True,
-        handoff=True
+        sender_reply=True, natural=True, connection="atomx", arguments="none", handoff=True
     ),
     "data-root": Spec(
         requires="owner",
@@ -84,7 +83,7 @@ COMMANDS: dict[str, Spec] = {
         dm_only=True,
     ),
     "forget atomx login": Spec(sender_reply=True, connection="atomx", transfer=True, natural=True,
-        dm_only=True, handoff=True, arguments="none"),
+        handoff=True, arguments="none"),
     "help": Spec(sender_reply=True, natural=True, arguments="none"),
     "init": Spec(natural=True, dm_only=True, handoff=True),
     "import session": Spec(natural=True, dm_only=True, handoff=True, arguments="none"),
@@ -136,7 +135,7 @@ COMMANDS: dict[str, Spec] = {
         dm_only=True,
     ),
     "replace atomx login": Spec(sender_reply=True, connection="atomx", transfer=True, natural=True,
-        dm_only=True, handoff=True, arguments="none"),
+        handoff=True, arguments="none"),
     "repos": Spec(exact_dm_only=True, natural=True, registry=True),
     "repos add": Spec(
         requires="owner",

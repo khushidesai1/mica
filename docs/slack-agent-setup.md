@@ -413,6 +413,11 @@ does not publish any DM content. Invite the bot, explicitly `publish <project> #
 the owner's DM, then ask there to make it the channel's default project and confirm the card. Other people need
 explicit project sharing to invoke it; channel viewers can read replies posted there.
 
+In a project channel, work stays visible to the project, including transfer cards and status.
+Approval cards name the requester; anyone else who clicks is told privately who can act. Only
+credentials go elsewhere: sign-in and connection links are sent to the requester's DM with
+`chat:write` to their user ID (no `im:write` needed).
+
 The optional default `AGENT_ACCESS_MODE=channel` admits members of **any enabled access channel** in the
 bot's workspace, including when they use the bot in DMs. Enabled channels are stored atomically
 in `projects/_access/channels.json`. The lab list below also admits its members in channel mode;

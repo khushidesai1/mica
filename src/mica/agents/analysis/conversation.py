@@ -585,10 +585,9 @@ async def run(
         tool_specs = [t for t in tool_specs if t["name"] not in {
             backchannel.TOOL, "propose_gcs_operations", "task_queue", "propose_transfer",
         }]
-    if (record.get("private_contribution") or record.get("ambient")
-            or not transfer_browse.private_context(bridge, record, grant)):
-        # Export names and personal request history stay out of shared conversations
-        # and unattended turns.
+    if not transfer_browse.offered(bridge, record, grant):
+        # Project channels see transfer reads like any project work. Unattended turns and
+        # email with outside recipients never do.
         tool_specs = [t for t in tool_specs if t["name"] not in transfer_browse.TOOLS]
     if record.get("workflow_parent"):
         tool_specs = [t for t in tool_specs if t["name"] in {

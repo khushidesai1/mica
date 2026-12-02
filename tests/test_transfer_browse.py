@@ -18,6 +18,7 @@ from mica.agents.analysis import (
     atomx_connections,
     conversation,
     conversation_skills,
+    surface,
     transfer_browse,
 )
 from mica.agents.analysis.transfers import BROWSE_GUIDE, Transfers
@@ -203,15 +204,21 @@ async def test_missing_folder_names_the_path_and_no_login_opens_no_connection(
     assert len(logins) == 1  # Only the first call reached the server.
 
 
-async def test_shared_conversations_and_disabled_flag_get_nothing(private, bridge):
+async def test_project_channels_read_transfers_and_unattended_turns_get_nothing(private, bridge):
     bridge, record, grant, server, _ = private
     channel = {**record, "payload": payload(channel="C1", channel_type="channel")}
     shared = access.resolve(bridge.app, bridge.settings, bridge.store, channel)
     assert not transfer_browse.private_context(bridge, channel, shared)
-    with pytest.raises(ValueError, match="private conversation"):
-        await transfer_browse.run(
-            bridge, bridge.store, shared, channel, transfer_browse.Status()
-        )
+    assert surface.shared_slack(channel) and transfer_browse.offered(bridge, channel, shared)
+    result = await transfer_browse.run(
+        bridge, bridge.store, shared, channel, transfer_browse.Status()
+    )
+    assert "requests" in result
+    for unattended in ({"ambient": True}, {"private_contribution": True}):
+        turn = {**channel, **unattended}
+        assert not transfer_browse.offered(bridge, turn, shared)
+        with pytest.raises(ValueError, match="Slack project conversations"):
+            await transfer_browse.run(bridge, bridge.store, shared, turn, transfer_browse.Status())
     bridge.settings.transfer_browse = False
     with pytest.raises(ValueError, match="not enabled"):
         await transfer_browse.run(bridge, bridge.store, grant, record, transfer_browse.Browse())
@@ -330,13 +337,48 @@ async def test_model_reads_status_then_answers_without_starting_a_transfer(priva
     assert returned["requests"] == [] and "## Choosing the source" in returned["playbook"]
 
 
-@pytest.mark.parametrize("change", ["ambient", "private_contribution", "shared", "disabled"])
-async def test_read_tools_are_offered_only_in_private_owner_conversations(private, change):
+def channel_turn(bridge, record):
+    from analysis_helpers import seed_project
+
+    seed_project(bridge.store, name="shared", channel="C1", publish=True)
+    record["payload"] = payload(channel="C1", channel_type="channel", kind="app_mention")
+    record["conversation_steps"] = []
+    grant = access.resolve(bridge.app, bridge.settings, bridge.store, record)
+    assert grant.allowed and not grant.private
+    return grant
+
+
+async def test_channel_turn_reads_transfers_and_answers_in_the_thread(private, monkeypatch):
+    bridge, record, _grant, _server, _ = private
+    grant = channel_turn(bridge, record)
+    notes = []
+
+    async def notify(event_id, saved, phase, text, **kwargs):
+        notes.append(text)
+
+    monkeypatch.setattr(bridge, "notify", notify)
+
+    def narrated(text):
+        return "tool_use", [
+            {"type": "text", "text": text},
+            {"type": "tool_use", "id": "t1", "name": "transfer_status", "input": {}},
+        ]
+
+    client = Client(
+        narrated("Checking your transfers."), narrated("TMA40 stopped in EXP_SECRET."),
+        reply("EXP_SECRET details."),
+    )
+    decision = await run((bridge, record["event_id"], record, grant), client)
+    assert decision.route == "reply" and decision.reply == "EXP_SECRET details."
+    assert {"browse_atomx", "transfer_status"} <= {t["name"] for t in client.calls[0]["tools"]}
+    # Transfer work is project work: the channel follows the narration like any other turn.
+    assert "Checking your transfers." in notes and "TMA40 stopped in EXP_SECRET." in notes
+
+
+@pytest.mark.parametrize("change", ["ambient", "private_contribution", "disabled"])
+async def test_read_tools_are_withheld_from_unattended_turns_and_when_off(private, change):
     bridge, record, grant, _server, _ = private
-    if change == "shared":
-        record["payload"] = payload(channel="C1", channel_type="channel")
-        grant = access.resolve(bridge.app, bridge.settings, bridge.store, record)
-    elif change == "disabled":
+    if change == "disabled":
         bridge.settings.transfer_browse = False
     else:
         record[change] = {"kind": "session_import"} if change == "ambient" else True

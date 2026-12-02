@@ -336,13 +336,6 @@ async def dispatch_command(
     if commands.spec(cmd.name).transfer:
         if not grant.allowed:
             return await finish(bridge, event_id, record, access.deny_text(grant))
-        if cmd.name == "atomx login status" and not grant.private:
-            return await finish(
-                bridge,
-                event_id,
-                record,
-                "Ask about your connection in a private conversation with Mica.",
-            )
         reply = await Transfers(bridge, storage).command(cmd, grant, record, event_id)
         return await finish(bridge, event_id, record, reply)
     if cmd.name != "init":
@@ -1024,7 +1017,11 @@ async def handle(
         await bridge.notify(event_id, record, "replying", "Mica is thinking")
         from . import transfer_browse
 
-        private_transfer_context = transfer_browse.private_context(bridge, record, grant)
+        # Transfer history is project work: DMs and project channels see it, email with
+        # outside recipients does not.
+        private_transfer_context = (
+            transfer_browse.private_context(bridge, record, grant) or surface.shared_slack(record)
+        )
         model_context = {
             **message_context(record),
             "active_work": record.get("active_work"),

@@ -182,11 +182,13 @@ def requester(payload: dict[str, Any], record: dict[str, Any]) -> None:
     event = record["payload"]["event"]
     if (
         payload.get("team", {}).get("id") != record["payload"]["team_id"]
-        or payload.get("user", {}).get("id") != event["user"]
         or payload.get("channel", {}).get("id") != event["channel"]
         or payload.get("message", {}).get("ts") != record.get("notice_ts")
     ):
         raise ValueError("Only the requester can confirm in the original thread.")
+    if payload.get("user", {}).get("id") != event["user"]:
+        # Project channels see the card; only the person who asked can act on it.
+        raise ValueError(f"Only the requester, <@{event['user']}>, can confirm this.")
 
 
 async def card(

@@ -246,8 +246,19 @@ async def deliver_private(
     failure_cause: Any = "connection_delivery_failed",
     blocks: list[dict[str, Any]] | None = None,
     replace: bool = False,
+    item: str = "",
+    in_conversation: bool = False,
 ) -> None:
+    """Send `text` to the verified requester alone: their DM or a sender-only email.
+
+    With `in_conversation`, a Slack item the project may see (a transfer card) stays in the
+    request's own thread instead, DM or channel. Links and credentials never use it.
+    `item` names what is being delivered ("transfer update", "AtoMx connection link") so a
+    refusal says what was held back instead of implying a lost login.
+    """
     from . import access, command_intent, email_delivery, surface
+
+    item = item or f"private {label} message"
 
     stage = namespace + "-" + hashlib.sha256(operation.encode()).hexdigest()[:24]
     receipt = f"{namespace}-delivery:{event_id}:{stage}"
@@ -275,13 +286,14 @@ async def deliver_private(
                 and event.get("channel_type") == "im"
                 and re.fullmatch(r"D[A-Z0-9]+", channel)
             )
-            if not in_request_dm:
-                # Shared channels must never receive credentials or approval links. chat:write
+            here = bool(in_request_dm or in_conversation)
+            if not here:
+                # Shared channels must never receive credentials or sign-in links. chat:write
                 # to the user ID posts in the app DM; conversations.open would need im:write.
                 channel = str(event.get("user", ""))
                 if not re.fullmatch(r"[UW][A-Z0-9]+", channel):
                     raise PermissionError("A one-to-one private conversation is required.")
-            thread = (event.get("thread_ts") or event["ts"]) if in_request_dm else None
+            thread = (event.get("thread_ts") or event["ts"]) if here else None
             if replace:
                 await replace_handler(
                     bridge,
@@ -292,7 +304,7 @@ async def deliver_private(
                     thread,
                     text,
                     blocks or [],
-                    adopt=bool(in_request_dm),
+                    adopt=here,
                 )
             else:
                 sent = await client.chat_postMessage(
@@ -303,7 +315,7 @@ async def deliver_private(
                     unfurl_links=False,
                     unfurl_media=False,
                 )
-                if not in_request_dm and not re.fullmatch(
+                if not here and not re.fullmatch(
                     r"D[A-Z0-9]+", str(sent.get("channel", ""))
                 ):
                     raise PermissionError("A one-to-one private conversation is required.")
@@ -317,8 +329,8 @@ async def deliver_private(
         # Permanent refusals must finish the request instead of retrying for an hour.
         if isinstance(exc, PermissionError):
             raise ValueError(
-                "I couldn't verify a private recipient. Please message Mica directly "
-                f"to connect your {label} account."
+                f"I couldn't confirm you as the only recipient of this {item}, so I didn't "
+                "send it. Nothing else changed."
             ) from None
         if isinstance(exc, SlackApiError) and exc.response.get("error") in {
             "missing_scope",
@@ -336,10 +348,11 @@ async def deliver_private(
             "account_inactive",
             "user_disabled",
         }:
+            where = "here" if in_conversation else "by direct message"
             raise ValueError(
-                f"Slack wouldn't let me deliver your private {label} link. Please message Mica "
-                f"in a one-to-one DM and ask to connect {label}. If you're already in that DM, "
-                "the operator needs to check Mica's Slack access."
+                f"Slack wouldn't let me send you this {item} {where}, so I stopped. "
+                "Nothing else changed. The operator needs to check Mica's Slack access."
             ) from None
         # No provider exceptions or link text in request error logs.
         raise RuntimeError(f"Private {label} delivery needs retry.") from None
+

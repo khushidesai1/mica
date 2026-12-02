@@ -16,6 +16,10 @@ from .transfers import Transfers
 ACTION_PREFIXES = ("mica_transfer_", "pistachio_transfer_")
 
 
+class NotRequester(ValueError):
+    """Someone else in a project channel clicked; tell them who can act."""
+
+
 def is_transfer(payload: dict[str, Any]) -> bool:
     if payload.get("type") == "view_submission":
         return payload.get("view", {}).get("callback_id") in {
@@ -63,9 +67,13 @@ async def handle(service: Transfers, payload: dict[str, Any]) -> dict[str, Any]:
                 or not message.get("ts")
                 or payload.get("channel", {}).get("id") != message["channel"]
                 or payload.get("message", {}).get("ts") != message["ts"]
-                or p["slack_user"] != user or p["requested_by"] != email
             ):
-                raise ValueError("Use your original private transfer card.")
+                raise ValueError("Use the current transfer card.")
+            if p["slack_user"] != user or p["requested_by"] != email:
+                raise NotRequester(
+                    f"Only <@{p['slack_user']}>, who requested this transfer, can approve or "
+                    "cancel it."
+                )
         service.authorize(p["project"], email, p)
         if modal:
             # Retired forms never persist or use raw Slack password fields.
@@ -85,7 +93,7 @@ async def handle(service: Transfers, payload: dict[str, Any]) -> dict[str, Any]:
             await service.cancel(pid, email, expected=expected)
         else:
             raise ValueError("Unknown transfer action.")
-    except Exception:
+    except Exception as exc:
         # Do not serialize exceptions, user input, provider responses, or raw payloads.
         if modal:
             return {
@@ -99,6 +107,7 @@ async def handle(service: Transfers, payload: dict[str, Any]) -> dict[str, Any]:
         await AsyncWebClient(token=service.app.slack_bot_token, timeout=5).chat_postEphemeral(
             channel=payload.get("channel", {}).get("id", ""),
             user=user,
-            text="That transfer action is unavailable, expired, or not authorized.",
+            text=str(exc) if isinstance(exc, NotRequester)
+            else "That transfer action is unavailable, expired, or not authorized.",
         )
     return {}
