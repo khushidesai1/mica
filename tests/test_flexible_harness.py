@@ -159,6 +159,43 @@ async def test_compaction_archives_evidence_and_keeps_request(flexible_turn, cap
     assert sdk.calls[1]["cache_control"] == {"type": "ephemeral"}
 
 
+async def test_truncated_compaction_resumes_with_shorter_rewrite_guidance(flexible_turn):
+    bridge, event_id, _, grant = flexible_turn
+    original = {"role": "user", "content": "Original authorized request"}
+    await conversation_state.save(bridge.store, event_id, {
+        "version": 1, "access": grant.signature, "calls": 8, "compactions": 0,
+        "messages": [original, {"role": "assistant", "content": "x" * 400000}],
+        "compacting": {"offset": 64000, "summary": "Previously verified finding."},
+    })
+    truncated = Client(reply(
+        "Incomplete summary must not replace accepted evidence", stop="max_tokens",
+    ))
+    with pytest.raises(direct.RoutingUnavailable):
+        await run(flexible_turn, truncated)
+    saved = await conversation_state.load(bridge.store, event_id)
+    assert saved["compacting"] == {
+        "offset": 64000, "summary": "Previously verified finding.", "output_truncated": True,
+    }
+    assert saved["messages"][0] == original
+    assert saved["messages"][1]["content"] == "x" * 400000
+
+    retry = Client(reply("Concise verified findings and source references."))
+    with pytest.raises(conversation_state.YieldConversation):
+        await run(flexible_turn, retry)
+    assert "previous attempt hit the output limit" in retry.calls[0]["system"]
+    assert retry.calls[0]["messages"] == truncated.calls[0]["messages"]
+    assert retry.calls[0]["max_tokens"] == truncated.calls[0]["max_tokens"]
+    saved = await conversation_state.load(bridge.store, event_id)
+    assert saved["compacting"] == {
+        "offset": 128000, "summary": "Concise verified findings and source references.",
+    }
+
+    following = Client(reply("Updated concise findings."))
+    with pytest.raises(conversation_state.YieldConversation):
+        await run(flexible_turn, following)
+    assert "previous attempt hit the output limit" not in following.calls[0]["system"]
+
+
 async def test_resumed_backchannel_reaches_compaction(flexible_turn, monkeypatch):
     bridge, event_id, _, grant = flexible_turn
     bridge.settings.backchannel = True
