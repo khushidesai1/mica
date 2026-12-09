@@ -247,6 +247,33 @@ async def test_approved_public_reference_is_read_directly_without_project_regist
     bridge.test_client.create_job.assert_not_called()
 
 
+async def test_model_can_select_repository_paths_then_broaden(turn, monkeypatch):
+    repo = "khushidesai1/nympheas-temp"
+    files = {"src/qc.py": "def qc(min_counts=20): pass", "src/plot.py": "def plot(): pass"}
+    fetch = AsyncMock(return_value=reference_repos.RepoSnapshot(
+        repo=repo, commit="a" * 40, files=files,
+    ))
+    monkeypatch.setattr(reference_repos, "fetch", fetch)
+    sdk = Client(
+        tool("read_sources", repos=[repo], paths=[{"repo": repo, "paths": ["src/qc.py"]}]),
+        tool("read_sources", repos=[repo], paths=[]),
+        reply(),
+    )
+    await run(turn, sdk)
+
+    def reference_at(call):
+        result = sdk.calls[call]["messages"][-1]["content"][0]["content"]
+        return json.loads(result[0]["text"])["references"][0]
+
+    selected = reference_at(1)
+    assert selected["files"] == {"src/qc.py": files["src/qc.py"]}
+    assert selected["available_paths"] == sorted(files)
+    assert selected["requested_files_complete"]
+    assert reference_at(2)["files"] == files
+    fetch.assert_awaited_once()
+    turn[0].test_client.create_job.assert_not_called()
+
+
 async def test_markdown_reply_is_formatted_for_slack_and_retry_preserves_original(
     turn, monkeypatch
 ):

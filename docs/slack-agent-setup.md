@@ -40,6 +40,12 @@ List, view and source-read tools can run in any order. Each source read remains 
 384 KiB and text attachments to 64 KiB; these limits protect individual reads. Active conversation
 context is compacted while the full original evidence remains saved. Source inspection never
 executes code.
+Source-read guidance favors task-relevant exact paths and reuse of earlier reads, with broader
+snapshots available when useful. For code/PR requests, the conversation gathers enough context
+to hand off; the worker can inspect the selected repository further. Compaction asks for a concise,
+deduplicated working handoff with source references instead of copied code or repository inventories.
+A truncated summary keeps its last accepted summary and cursor; the next attempt receives guidance
+to rewrite more concisely. These are model instructions, not new read limits or fixed file selections.
 All reads are restricted to authorized catalog/project repositories, registered attachments and
 this thread's history. Access is checked before each tool and again before delivery. Invalid tool
 input is returned to Claude for correction. Timeouts retry with saved context and backoff;
